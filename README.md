@@ -83,8 +83,8 @@ server.mjs (零依赖 Node.js MCP + OAuth 2.1 + 沙箱策略引擎)
 
 #### 步骤 1：克隆仓库并准备配置
 ```powershell
-git clone <your-repo-url>
-cd local-fs-mcp
+git clone https://github.com/biu00/gemini-local-fs-mcp.git
+cd gemini-local-fs-mcp
 ```
 *(可选)* 复制 `config.example.json` 为 `config.json` 并修改 `workspaceDir` 为你想授权的目录（默认首次运行 `.\start.ps1` 会自动生成 `config.json` 并自动读取你的 Tailscale 域名）。
 
@@ -165,8 +165,8 @@ cd local-fs-mcp
 
 #### 1. Clone the repository
 ```powershell
-git clone <your-repo-url>
-cd local-fs-mcp
+git clone https://github.com/biu00/gemini-local-fs-mcp.git
+cd gemini-local-fs-mcp
 ```
 *(Optional)* Copy `config.example.json` to `config.json` and customize `workspaceDir`. If omitted, `start.ps1` automatically creates `config.json` and detects your Tailscale Funnel hostname on first launch.
 
