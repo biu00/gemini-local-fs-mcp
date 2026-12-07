@@ -18,6 +18,9 @@ const DATA_DIR = process.env.MCP_DATA_DIR
   : path.join(SERVER_REAL_DIR, ".data");
 const BACKUP_DIR = path.join(DATA_DIR, "backups");
 const TRASH_DIR = path.join(DATA_DIR, "trash");
+const CONFIG_PATH = path.join(SERVER_REAL_DIR, "config.json");
+const SNAPSHOTS_INDEX_PATH = path.join(DATA_DIR, "snapshots-index.json");
+const GLOBAL_MEMORY_PATH = path.join(DATA_DIR, "memory.md");
 const MASTER_KEY_PATH = path.join(DATA_DIR, "master.key");
 const OAUTH_STATE_PATH = path.join(DATA_DIR, "oauth-state.enc");
 const POLICY_STATE_PATH = path.join(DATA_DIR, "policy-state.enc");
@@ -206,7 +209,7 @@ const CONFIG = loadConfig();
 if (!fs.existsSync(CONFIG.workspaceDir)) {
   fs.mkdirSync(CONFIG.workspaceDir, { recursive: true });
 }
-const WORKSPACE_REAL = fs.realpathSync(CONFIG.workspaceDir);
+let WORKSPACE_REAL = fs.realpathSync(CONFIG.workspaceDir);
 if (
   WORKSPACE_REAL.toLowerCase() === SERVER_REAL_DIR.toLowerCase() ||
   path.resolve(WORKSPACE_REAL).toLowerCase().startsWith(path.resolve(DATA_DIR).toLowerCase())
@@ -214,6 +217,133 @@ if (
   throw new Error(
     "安全配置错误：禁止将 MCP 服务器源码根目录本身或 .data 设为工作区，请使用独立目录（如 ../workspace 或 ./workspace）"
   );
+}
+
+// 文件修改快照索引（支持一键撤销回滚，最多保留最近 50 条）
+const MAX_SNAPSHOTS = 50;
+function loadSnapshotsIndex() {
+  try {
+    if (fs.existsSync(SNAPSHOTS_INDEX_PATH)) {
+      const parsed = JSON.parse(fs.readFileSync(SNAPSHOTS_INDEX_PATH, "utf8"));
+      if (Array.isArray(parsed)) return parsed.slice(0, MAX_SNAPSHOTS);
+    }
+  } catch {}
+  return [];
+}
+let recentSnapshots = loadSnapshotsIndex();
+
+function saveSnapshotsIndex() {
+  try {
+    fs.writeFileSync(SNAPSHOTS_INDEX_PATH, JSON.stringify(recentSnapshots.slice(0, MAX_SNAPSHOTS), null, 2), "utf8");
+  } catch (err) {
+    console.error(`[Snapshot] 保存快照索引失败: ${err.message}`);
+  }
+}
+
+function recordFileSnapshot({ tool, targetPath, backupPath = null, trashPath = null, existedBefore = true }) {
+  const entry = {
+    id: crypto.randomBytes(4).toString("hex"),
+    time: new Date().toISOString(),
+    tool,
+    targetPath,
+    displayPath: formatDisplayPath(targetPath),
+    existedBefore,
+    backupPath,
+    trashPath,
+    reverted: false,
+  };
+  recentSnapshots.unshift(entry);
+  if (recentSnapshots.length > MAX_SNAPSHOTS) {
+    recentSnapshots.length = MAX_SNAPSHOTS;
+  }
+  saveSnapshotsIndex();
+  notifyOverlay("sync");
+  return entry;
+}
+
+function undoSnapshotEntry(snapshotId = "") {
+  const entry = snapshotId
+    ? recentSnapshots.find((s) => s.id === snapshotId && !s.reverted)
+    : recentSnapshots.find((s) => !s.reverted);
+  if (!entry) {
+    throw new Error(snapshotId ? `未找到可回滚的快照: ${snapshotId}` : "当前没有可回滚的文件修改记录");
+  }
+  assertNotHardBlocked(entry.targetPath, entry.targetPath, entry.targetPath, true);
+
+  if (entry.tool === "delete_file") {
+    if (!entry.trashPath || !fs.existsSync(entry.trashPath)) {
+      throw new Error(`回收站备份文件已丢失，无法恢复: ${entry.displayPath}`);
+    }
+    fs.mkdirSync(path.dirname(entry.targetPath), { recursive: true });
+    fs.copyFileSync(entry.trashPath, entry.targetPath);
+  } else if (entry.existedBefore) {
+    if (!entry.backupPath || !fs.existsSync(entry.backupPath)) {
+      throw new Error(`修改前备份文件已丢失，无法回滚: ${entry.displayPath}`);
+    }
+    fs.mkdirSync(path.dirname(entry.targetPath), { recursive: true });
+    fs.copyFileSync(entry.backupPath, entry.targetPath);
+  } else {
+    // 原本是新建的文件：撤销时移入隔离回收站，避免彻底丢失
+    if (fs.existsSync(entry.targetPath) && fs.lstatSync(entry.targetPath).isFile()) {
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+      const trashPath = path.join(TRASH_DIR, `${safeBackupPathSegment(entry.targetPath)}.undo-${stamp}`);
+      fs.mkdirSync(path.dirname(trashPath), { recursive: true });
+      try {
+        fs.renameSync(entry.targetPath, trashPath);
+      } catch {
+        fs.copyFileSync(entry.targetPath, trashPath);
+        fs.unlinkSync(entry.targetPath);
+      }
+    }
+  }
+
+  entry.reverted = true;
+  entry.revertedAt = new Date().toISOString();
+  saveSnapshotsIndex();
+  pushAuditLog({
+    type: "snapshot_reverted",
+    id: entry.id,
+    tool: entry.tool,
+    path: formatDisplayPath(entry.targetPath),
+  });
+  console.log(`[快照回滚] 已撤销 #${entry.id} (${entry.tool} -> ${entry.targetPath})`);
+  notifyOverlay("sync");
+  return entry;
+}
+
+function switchWorkspaceDir(rawDir) {
+  const input = String(rawDir || "").trim();
+  if (!input) throw new Error("工作区路径不能为空");
+  const resolved = path.resolve(input);
+  if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+    throw new Error(`目标路径不存在或不是文件夹: ${resolved}`);
+  }
+  const realDir = fs.realpathSync(resolved);
+  if (
+    realDir.toLowerCase() === SERVER_REAL_DIR.toLowerCase() ||
+    path.resolve(realDir).toLowerCase().startsWith(path.resolve(DATA_DIR).toLowerCase())
+  ) {
+    throw new Error("安全拒绝：禁止将 MCP 服务器源码目录本身或 .data 设为工作区");
+  }
+  assertNotHardBlocked(realDir, realDir, realDir, false);
+
+  WORKSPACE_REAL = realDir;
+  CONFIG.workspaceDir = realDir;
+  try {
+    let fileCfg = {};
+    if (fs.existsSync(CONFIG_PATH)) {
+      fileCfg = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8"));
+    }
+    fileCfg.workspaceDir = realDir;
+    fs.writeFileSync(CONFIG_PATH, JSON.stringify(fileCfg, null, 2) + "\n", "utf8");
+  } catch (err) {
+    console.warn(`[Config] 持久化新工作区路径到 config.json 失败: ${err.message}`);
+  }
+
+  pushAuditLog({ type: "workspace_switched", path: realDir });
+  console.log(`[工作区切换] 已切换默认主工作区为: ${realDir}`);
+  notifyOverlay("sync");
+  return realDir;
 }
 
 // ============================================================
@@ -719,6 +849,14 @@ function getPanelSnapshot(focusApprovalId = "", includeLocalSecretInfo = false) 
     trustedDirs: Array.from(trustedDirs.values()),
     pendingApprovals: pendingList,
     focusApprovalId: focusApprovalId || (pendingList[0]?.id ?? ""),
+    undoableCount: recentSnapshots.filter((s) => !s.reverted).length,
+    recentSnapshots: recentSnapshots.slice(0, 10).map((s) => ({
+      id: s.id,
+      time: s.time,
+      tool: s.tool,
+      displayPath: s.displayPath,
+      reverted: s.reverted,
+    })),
     recentLogs: auditLogs.slice(0, 12),
     ...(includeLocalSecretInfo
       ? {
@@ -1294,6 +1432,141 @@ const TOOLS = [
       openWorldHint: true,
     },
   },
+  {
+    name: "get_directory_tree",
+    title: "获取项目目录树",
+    description:
+      "以紧凑树形结构返回工作区或指定目录的文件概览，自动忽略 node_modules、.git、.venv、dist 等噪音目录，适合快速摸清项目整体结构。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: {
+          type: "string",
+          description: "起始目录，相对路径以主工作区为基准（省略时默认为 '.'）。",
+        },
+        max_depth: {
+          type: "integer",
+          description: "最大递归深度，取值 1-6，默认 3。",
+          minimum: 1,
+          maximum: 6,
+        },
+        max_entries: {
+          type: "integer",
+          description: "最大返回条目数，取值 20-500，默认 200。",
+          minimum: 20,
+          maximum: 500,
+        },
+      },
+    },
+    annotations: {
+      title: "获取项目目录树",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "list_snapshots",
+    title: "查看可回滚快照",
+    description:
+      "列出最近通过 write_file / edit_file / delete_file 留下的本地自动快照记录，可用于确认可撤销的改动列表。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        limit: {
+          type: "integer",
+          description: "返回条数上限（1-50，默认 15）。",
+          minimum: 1,
+          maximum: 50,
+        },
+      },
+    },
+    annotations: {
+      title: "查看可回滚快照",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "undo_file_change",
+    title: "撤销文件修改",
+    description:
+      "根据快照 ID（省略时自动撤销最近一条未撤销的修改）恢复被 write_file / edit_file / delete_file 修改或删除的文件。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        snapshot_id: {
+          type: "string",
+          description: "可选，来自 list_snapshots 的快照 id；省略时撤销最近一次修改。",
+        },
+      },
+    },
+    annotations: {
+      title: "撤销文件修改",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "read_memory",
+    title: "读取持久化记忆",
+    description:
+      "读取持久化保存的跨项目全局习惯记忆 (.data/memory.md) 与/或当前工作区的项目记忆 (.gemini-memory.md)，便于在新对话中立刻恢复上下文与项目约定。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        scope: {
+          type: "string",
+          enum: ["all", "global", "workspace"],
+          description: "读取范围：'all'（默认，同时返回全局与当前工作区记忆）、'global' 或 'workspace'。",
+        },
+      },
+    },
+    annotations: {
+      title: "读取持久化记忆",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "save_memory",
+    title: "保存持久化记忆",
+    description:
+      "将用户偏好、项目架构约定或避坑经验写入持久化记忆文件，便于后续新对话自动衔接。scope='workspace' 写入当前工作区 .gemini-memory.md，scope='global' 写入跨项目 .data/memory.md。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        scope: {
+          type: "string",
+          enum: ["workspace", "global"],
+          description: "保存范围：'workspace'（默认）或 'global'。",
+        },
+        content: {
+          type: "string",
+          description: "要写入或追加的 Markdown 记忆文本。",
+        },
+        append: {
+          type: "boolean",
+          description: "是否追加到末尾，默认 true；设为 false 则覆盖原内容。",
+        },
+      },
+      required: ["content"],
+    },
+    annotations: {
+      title: "保存持久化记忆",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+  },
   // 专供内嵌 MCP App (iframe) 调用的受保护操作工具：
   // 1) visibility: ["app"] 使宿主对大模型完全隐藏该工具；
   // 2) 服务端强制验证 256-bit UI_CAPABILITY_SECRET（仅存在于 ui:// 资源中，LLM 无法读取），双重防伪造！
@@ -1567,12 +1840,19 @@ function executeMcpTool(name, rawArgs = {}) {
       }
 
       fs.mkdirSync(path.dirname(target), { recursive: true });
+      const existedBefore = fs.existsSync(target);
       const backup = backupFileIfExists(target);
       if (isAppend) {
         fs.appendFileSync(target, content, "utf8");
       } else {
         fs.writeFileSync(target, content, "utf8");
       }
+      const snapEntry = recordFileSnapshot({
+        tool: "write_file",
+        targetPath: target,
+        backupPath: backup ? path.join(BACKUP_DIR, backup) : null,
+        existedBefore,
+      });
       pushAuditLog({
         type: "file_written",
         mode: isAppend ? "append" : "write",
@@ -1591,6 +1871,7 @@ function executeMcpTool(name, rawArgs = {}) {
                 mode: isAppend ? "append" : "write",
                 bytes: contentBytes,
                 backupId: backup,
+                snapshotId: snapEntry.id,
               },
               null,
               2
@@ -1655,6 +1936,12 @@ function executeMcpTool(name, rawArgs = {}) {
 
       const backup = backupFileIfExists(target);
       fs.writeFileSync(target, updated, "utf8");
+      const snapEntry = recordFileSnapshot({
+        tool: "edit_file",
+        targetPath: target,
+        backupPath: backup ? path.join(BACKUP_DIR, backup) : null,
+        existedBefore: true,
+      });
       pushAuditLog({
         type: "file_edited",
         path: formatDisplayPath(target),
@@ -1671,6 +1958,7 @@ function executeMcpTool(name, rawArgs = {}) {
                 path: formatDisplayPath(target),
                 replacements: args.replace_all ? occurrences : 1,
                 backupId: backup,
+                snapshotId: snapEntry.id,
               },
               null,
               2
@@ -1710,6 +1998,13 @@ function executeMcpTool(name, rawArgs = {}) {
         fs.unlinkSync(target);
       }
 
+      const snapEntry = recordFileSnapshot({
+        tool: "delete_file",
+        targetPath: target,
+        trashPath,
+        existedBefore: true,
+      });
+
       pushAuditLog({
         type: "file_deleted_to_trash",
         path: formatDisplayPath(target),
@@ -1724,6 +2019,7 @@ function executeMcpTool(name, rawArgs = {}) {
                 ok: true,
                 deleted: formatDisplayPath(target),
                 trashId: path.relative(TRASH_DIR, trashPath).replace(/\\/g, "/"),
+                snapshotId: snapEntry.id,
               },
               null,
               2
@@ -1947,6 +2243,207 @@ function executeMcpTool(name, rawArgs = {}) {
         ],
         isError: result.exitCode !== 0 || result.timedOut,
       };
+    }
+
+    case "get_directory_tree": {
+      assertAllowedKeys(args, ["path", "max_depth", "max_entries"]);
+      const maxDepth = Math.min(6, Math.max(1, Number(args.max_depth || 3)));
+      const maxEntries = Math.min(500, Math.max(20, Number(args.max_entries || 200)));
+      const rootDir = authorizeFileAccess({
+        userPath: args.path || ".",
+        isWrite: false,
+        toolName: "get_directory_tree",
+        summary: `生成目录树 (depth=${maxDepth})`,
+      });
+      if (!fs.existsSync(rootDir) || !fs.statSync(rootDir).isDirectory()) {
+        throw new Error(`目标路径不存在或不是文件夹: ${args.path || "."}`);
+      }
+
+      const lines = [`${formatDisplayPath(rootDir)}/`];
+      let count = 0;
+      let truncated = false;
+
+      function walkTree(dir, depth, prefix) {
+        if (depth > maxDepth || truncated) return;
+        let items = [];
+        try {
+          items = fs.readdirSync(dir, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        items = items
+          .filter((d) => !IGNORED_SCAN_DIRS.has(d.name))
+          .sort((a, b) => {
+            if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
+            return a.name.localeCompare(b.name);
+          });
+
+        for (let i = 0; i < items.length; i++) {
+          if (count >= maxEntries) {
+            truncated = true;
+            return;
+          }
+          const item = items[i];
+          const isLast = i === items.length - 1;
+          const branch = isLast ? "└── " : "├── ";
+          const full = path.join(dir, item.name);
+          count++;
+          if (item.isDirectory()) {
+            lines.push(`${prefix}${branch}${item.name}/`);
+            walkTree(full, depth + 1, prefix + (isLast ? "    " : "│   "));
+          } else {
+            lines.push(`${prefix}${branch}${item.name}`);
+          }
+        }
+      }
+
+      walkTree(rootDir, 1, "");
+      if (truncated) lines.push("... (已达到 max_entries 上限)");
+
+      return {
+        content: [{ type: "text", text: lines.join("\n") }],
+        isError: false,
+      };
+    }
+
+    case "list_snapshots": {
+      assertAllowedKeys(args, ["limit"]);
+      const limit = Math.min(50, Math.max(1, Number(args.limit || 15)));
+      const items = recentSnapshots.slice(0, limit).map((s) => ({
+        id: s.id,
+        time: s.time,
+        tool: s.tool,
+        path: s.displayPath,
+        existedBefore: s.existedBefore,
+        reverted: s.reverted,
+      }));
+      return {
+        content: [{ type: "text", text: JSON.stringify({ total: recentSnapshots.length, snapshots: items }, null, 2) }],
+        isError: false,
+      };
+    }
+
+    case "undo_file_change": {
+      assertAllowedKeys(args, ["snapshot_id"]);
+      const snapId = String(args.snapshot_id || "").trim();
+      const targetEntry = snapId
+        ? recentSnapshots.find((s) => s.id === snapId && !s.reverted)
+        : recentSnapshots.find((s) => !s.reverted);
+      if (!targetEntry) {
+        throw new Error(snapId ? `未找到可回滚的快照: ${snapId}` : "当前没有可回滚的文件修改记录");
+      }
+      // 复用标准写权限审批（只读模式或工作区外文件照常审批）
+      authorizeFileAccess({
+        userPath: targetEntry.targetPath,
+        isWrite: true,
+        toolName: "undo_file_change",
+        summary: `回滚快照 #${targetEntry.id} (${targetEntry.tool})`,
+      });
+      const reverted = undoSnapshotEntry(targetEntry.id);
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(
+              {
+                ok: true,
+                revertedSnapshotId: reverted.id,
+                tool: reverted.tool,
+                path: formatDisplayPath(reverted.targetPath),
+              },
+              null,
+              2
+            ),
+          },
+        ],
+        isError: false,
+      };
+    }
+
+    case "read_memory": {
+      assertAllowedKeys(args, ["scope"]);
+      const scope = String(args.scope || "all");
+      if (!["all", "global", "workspace"].includes(scope)) {
+        throw new Error("scope 仅支持 'all'、'global' 或 'workspace'");
+      }
+      const result = { workspaceDir: WORKSPACE_REAL };
+      if (scope === "all" || scope === "global") {
+        result.globalMemory = fs.existsSync(GLOBAL_MEMORY_PATH)
+          ? fs.readFileSync(GLOBAL_MEMORY_PATH, "utf8")
+          : "";
+      }
+      if (scope === "all" || scope === "workspace") {
+        const wsMemPath = path.join(WORKSPACE_REAL, ".gemini-memory.md");
+        result.workspaceMemory = fs.existsSync(wsMemPath)
+          ? fs.readFileSync(wsMemPath, "utf8")
+          : "";
+      }
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        isError: false,
+      };
+    }
+
+    case "save_memory": {
+      assertAllowedKeys(args, ["scope", "content", "append"]);
+      const scope = String(args.scope || "workspace");
+      const content = String(args.content ?? "");
+      const isAppend = args.append !== false;
+      if (!["workspace", "global"].includes(scope)) {
+        throw new Error("scope 仅支持 'workspace' 或 'global'");
+      }
+      if (!content.trim()) throw new Error("记忆内容 content 不能为空");
+      if (Buffer.byteLength(content, "utf8") > 128 * 1024) {
+        throw new Error("单次写入记忆超过 128KB 上限");
+      }
+
+      if (scope === "workspace") {
+        const wsMemPath = authorizeFileAccess({
+          userPath: ".gemini-memory.md",
+          isWrite: true,
+          toolName: "save_memory",
+          summary: `${isAppend ? "追加" : "覆盖"}工作区记忆 (.gemini-memory.md)`,
+        });
+        const existed = fs.existsSync(wsMemPath);
+        const backup = backupFileIfExists(wsMemPath);
+        if (isAppend && existed) {
+          fs.appendFileSync(wsMemPath, `\n${content.trim()}\n`, "utf8");
+        } else {
+          fs.writeFileSync(wsMemPath, `${content.trim()}\n`, "utf8");
+        }
+        recordFileSnapshot({
+          tool: "write_file",
+          targetPath: wsMemPath,
+          backupPath: backup ? path.join(BACKUP_DIR, backup) : null,
+          existedBefore: existed,
+        });
+        return {
+          content: [{ type: "text", text: JSON.stringify({ ok: true, scope: "workspace", path: ".gemini-memory.md", append: isAppend }, null, 2) }],
+          isError: false,
+        };
+      } else {
+        if (currentPermissionMode === "read_only") {
+          const approval = createPendingApproval({
+            toolName: "save_memory",
+            targetPath: GLOBAL_MEMORY_PATH,
+            normTarget: GLOBAL_MEMORY_PATH.toLowerCase(),
+            isWrite: true,
+            reason: "当前为只读模式，写入全局记忆需要确认",
+            summary: `${isAppend ? "追加" : "覆盖"}跨项目全局记忆`,
+          });
+          throw new ApprovalRequiredError(approval);
+        }
+        if (isAppend && fs.existsSync(GLOBAL_MEMORY_PATH)) {
+          fs.appendFileSync(GLOBAL_MEMORY_PATH, `\n${content.trim()}\n`, "utf8");
+        } else {
+          fs.writeFileSync(GLOBAL_MEMORY_PATH, `${content.trim()}\n`, "utf8");
+        }
+        pushAuditLog({ type: "global_memory_saved", append: isAppend });
+        return {
+          content: [{ type: "text", text: JSON.stringify({ ok: true, scope: "global", append: isAppend }, null, 2) }],
+          isError: false,
+        };
+      }
     }
 
     default:
@@ -3656,6 +4153,30 @@ const localAdminServer = http.createServer(async (req, res) => {
         );
         return;
       }
+      if (body.action === "set_workspace") {
+        const newDir = switchWorkspaceDir(body.dir);
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            message: `已切换默认工作区: ${newDir}`,
+            snapshot: getPanelSnapshot("", true),
+          })
+        );
+        return;
+      }
+      if (body.action === "undo_snapshot") {
+        const reverted = undoSnapshotEntry(String(body.snapshot_id || ""));
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            message: `已撤销修改: ${reverted.displayPath}`,
+            snapshot: getPanelSnapshot("", true),
+          })
+        );
+        return;
+      }
       const outcome = applyUserControlDecision(body);
       outcome.snapshot = getPanelSnapshot("", true);
       res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
@@ -3686,7 +4207,7 @@ mcpServer.listen(CONFIG.port, CONFIG.host, () => {
   localAdminServer.listen(CONFIG.adminPort, CONFIG.host, () => {
     fs.writeFileSync(OVERLAY_TOKEN_PATH, OVERLAY_SECRET, { mode: 0o600 });
     console.log("============================================================");
-    console.log("  🛡️ 本地文件 MCP 服务器 v0.1.0 (Experimental) 已启动");
+    console.log("  🛡️ 本地文件 MCP 服务器 v0.2.0 (Workbench) 已启动");
     console.log("============================================================");
     console.log(`  公网固定入口 : ${CONFIG.publicOrigin}/mcp`);
     console.log(`  本地 MCP监听 : http://${CONFIG.host}:${CONFIG.port}/mcp`);

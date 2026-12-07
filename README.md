@@ -6,7 +6,7 @@
 
 **专为 Gemini 官方网页端 & Windows 客户端（Spark / 关联应用）打造的 100% 合规本地文件 MCP 工具**
 
-[![Version](https://img.shields.io/badge/Version-0.1.0--experimental-orange.svg)](#)
+[![Version](https://img.shields.io/badge/Version-0.2.0--workbench-orange.svg)](#)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-18%2B%20(Zero%20Deps)-339933.svg)](https://nodejs.org/)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%2B%20OAuth%202.1-6366f1.svg)](https://modelcontextprotocol.io/)
@@ -27,17 +27,21 @@
 **Gemini LocalFS MCP** 是一个零外部依赖的本地文件系统 MCP 服务器，通过 Gemini 官方原生的 **「关联应用 → 自定义 MCP 服务器」** 通道，让 **Gemini 网页端** 与 **Gemini Windows 客户端** 安全、合规地读取、搜索、创建与局部编辑你电脑上的本地文件。
 
 > **为什么安全合规？**
-> 本项目**不提取 Cookie、不逆向接口、不注入网页 DOM、不修改客户端**，100% 遵循 Google 官方公开的 **MCP Streamable HTTP + OAuth 2.1（PKCE + 动态注册）** 规范，账号零封禁风险。*(注：当前为 `v0.1.0` 实验性质早期版本，欢迎反馈改进)*
+> 本项目**不提取 Cookie、不逆向接口、不注入网页 DOM、不修改客户端**，100% 遵循 Google 官方公开的 **MCP Streamable HTTP + OAuth 2.1（PKCE + 动态注册）** 规范，账号零封禁风险。*(注：当前为 `v0.2.0` 工作台升级版，欢迎反馈改进)*
 
 ### 🚀 核心特性
 
 - **100% 零依赖 Node.js 实现**：无需 `npm install`，直接运行在原生 Node.js 18+ 上。
 - **完整 OAuth 2.1 安全握手**：内置 RFC 9728（受保护资源发现）、RFC 8414（授权服务器发现）、RFC 7591（动态客户端注册 + Google 官方回调域名白名单）、PKCE S256 强制校验、Refresh Token 轮换与 **一次性 6 位 PIN 授权（用后即焚 + 防爆破锁定）**。
 - **Tailscale Funnel 永久固定域名**：免费自动分配 `https://<你的设备>.<tailnet>.ts.net/mcp` 固定 HTTPS 入口，在 Gemini 中绑定一次即可长期复用，配合本地 **AES-256-GCM 加密持久化**，重启电脑无需重复绑定。
-- **三档权限模型 + Windows 悬浮审批弹窗**：
+- **Gemini 常驻药丸工作台 + 三档权限审批**（[overlay.ps1](./overlay.ps1)）：
+  - ✨ **常驻玻璃药丸（免终端操作）**：仅在 Gemini 窗口处于前台时自动贴附输入框右上方（切去其它应用自动隐身、零系统托盘），轻点展开即可**热切换工作区目录**、**一键撤销文件修改**、打开管理台或后台重启；
   - 🔒 **只读模式 (`read_only`)**：仅允许读取主工作区，任何写入或越界操作均需人工审批；
-  - ⚖️ **自主处理 (`auto_workspace`，默认)**：主工作区内自由读写，访问工作区外路径时自动弹出审批卡片（支持单次放行 / 信任该目录 / 拒绝）；
-  - 🔓 **完全放行 (`full_access`)**：工作区及额外信任目录外也可放行，但仍保留系统硬禁区防护。
+  - ⚖️ **自主处理 (`auto_workspace`，默认)**：主工作区内自由读写，访问工作区外路径或执行命令时自动弹出审批卡片（支持单次放行 / 信任该目录 / 拒绝）；
+  - 🔓 **完全放行 (`full_access`)**：常规路径与命令免批执行，但仍保留系统硬禁区防护。
+- **自动快照回滚 & 持久化项目记忆**：
+  - 每次 `write_file` / `edit_file` / `delete_file` 均自动记录快照，支持在药丸面板或通过 `undo_file_change` 一键撤销；
+  - 内置 `read_memory` / `save_memory`（跨项目 `.data/memory.md` 与项目内 `.gemini-memory.md`），新开对话也能瞬间衔接上下文。
 - **多道防误删 / 防逃逸安全锁**：
   - 强制隔离系统敏感目录（`C:\Windows`、`.ssh`、`.aws`、浏览器配置目录、本服务自身目录等）；
   - 修改/覆写文件前自动备份到 `.data/backups/`；
@@ -73,8 +77,12 @@ server.mjs (零依赖 Node.js MCP + OAuth 2.1 + 沙箱策略引擎)
 | `edit_file` | 精准局部文本替换（修改前自动备份） |
 | `delete_file` | 安全删除文件（移入 `.data/trash/` 回收站） |
 | `search_files` | 按文件名或文本内容关键词搜索目录 |
+| `get_directory_tree` | 输出紧凑项目目录树（自动跳过 `node_modules`/`.git`/`.venv`/`dist` 等噪音目录） |
+| `list_snapshots` | 列出最近可回滚的文件修改/删除快照 |
+| `undo_file_change` | 一键撤销最近一次（或指定 ID）文件写入、编辑或删除操作 |
+| `read_memory` | 读取跨项目全局记忆（`.data/memory.md`）与当前工作区记忆（`.gemini-memory.md`） |
+| `save_memory` | 将偏好、项目约定或踩坑笔记写入持久化记忆文件 |
 | `run_command` | 执行本机 PowerShell 或 Git 命令（支持超时与输出截断；非「完全放行」档位下每次执行均需弹窗人工审批） |
-| `run_command` | 在本机执行 PowerShell 或 Git 命令，返回退出码 / stdout / stderr（非「完全放行」档位下每次需悬浮审批放行） |
 
 ### ⚡ 快速开始（真正零前置一键跑起）
 
@@ -151,17 +159,21 @@ powershell -ExecutionPolicy Bypass -File .\start.ps1
 **Gemini LocalFS MCP** is a zero-dependency local filesystem MCP server built specifically for **Google Gemini Web** and the **Gemini Windows Desktop App (Spark / Connected Apps)**. It lets Gemini safely read, search, create, and edit local files through Google's official custom MCP connector.
 
 > **100% Google ToS Compliant:**
-> No cookie extraction, no reverse-engineered APIs, no browser DOM injection, and no client patching. It speaks standard **MCP Streamable HTTP + OAuth 2.1 (PKCE + Dynamic Client Registration)** directly through Gemini's official Connected Apps interface. *(Note: Current release `v0.1.0` is an experimental early build.)*
+> No cookie extraction, no reverse-engineered APIs, no browser DOM injection, and no client patching. It speaks standard **MCP Streamable HTTP + OAuth 2.1 (PKCE + Dynamic Client Registration)** directly through Gemini's official Connected Apps interface. *(Note: Current release `v0.2.0` adds the Gemini dock pill workbench, hot workspace switching, snapshot undo, and persistent memory.)*
 
 ### 🚀 Features
 
 - **Zero External Dependencies**: Pure Node.js (18+) using built-in modules only — no `npm install` needed.
 - **Full OAuth 2.1 Security Stack**: Implements RFC 9728 (Protected Resource Metadata), RFC 8414 (Authorization Server Metadata), RFC 7591 (Dynamic Client Registration with Google callback allowlist), mandatory PKCE S256, Refresh Token Rotation, and a **one-time 6-digit PIN consent gate** (auto-burned after single use + brute-force lockout).
 - **Permanent HTTPS via Tailscale Funnel**: Uses your free Tailscale Funnel domain (`https://<device>.<tailnet>.ts.net/mcp`) with **AES-256-GCM encrypted token persistence**, so you only bind once in Gemini and stay connected across reboots.
-- **3-Tier Permission Modes + Windows Floating Approval Overlay**:
+- **Gemini Floating Dock Pill + 3-Tier Permission Overlay** ([overlay.ps1](./overlay.ps1)):
+  - ✨ **Auto-Docking Pill (Zero Terminal, Zero System Tray)**: Appears automatically near the Gemini input box only when Gemini is in the foreground (auto-hides when switching apps). Click to expand for **hot workspace switching**, **one-click file undo**, admin console, or silent restart.
   - 🔒 **Read-Only (`read_only`)**: Read-only inside workspace; writes or external paths require approval.
-  - ⚖️ **Auto Workspace (`auto_workspace`, default)**: Autonomous read/write inside workspace; accessing paths outside triggers an interactive approval card (Allow Once / Trust Directory / Deny).
+  - ⚖️ **Auto Workspace (`auto_workspace`, default)**: Autonomous read/write inside workspace; out-of-workspace paths and commands trigger an interactive approval card (Allow Once / Trust Directory / Deny).
   - 🔓 **Full Access (`full_access`)**: Streamlined access with hard-blocked system/credential directories always protected.
+- **Snapshot Undo & Persistent Memory**:
+  - Every `write_file`, `edit_file`, and `delete_file` records an automatic snapshot undoable via the overlay or `undo_file_change`.
+  - Built-in `read_memory` / `save_memory` (`.data/memory.md` + workspace `.gemini-memory.md`) keeps context across new Gemini chats.
 - **Built-in Safety Nets**:
   - Hard-blocks sensitive paths (`C:\Windows`, `.ssh`, `.aws`, browser profiles, and this server's own directory to prevent self-modification).
   - Auto-backups to `.data/backups/` before overwriting or editing files.
@@ -180,8 +192,12 @@ powershell -ExecutionPolicy Bypass -File .\start.ps1
 | `edit_file` | Performs exact targeted text replacement (auto-backup before edit) |
 | `delete_file` | Soft-deletes a file by moving it into `.data/trash/` |
 | `search_files` | Searches workspace files by filename or text content |
+| `get_directory_tree` | Outputs a compact project tree (auto-ignoring `node_modules`, `.git`, `.venv`, `dist`) |
+| `list_snapshots` | Lists recent undoable file-change snapshots |
+| `undo_file_change` | Reverts the latest (or specified) `write_file`, `edit_file`, or `delete_file` change |
+| `read_memory` | Reads persistent global (`.data/memory.md`) and workspace (`.gemini-memory.md`) memory |
+| `save_memory` | Saves preferences or project notes into persistent memory files |
 | `run_command` | Runs local PowerShell or Git commands (with timeout & output caps; requires interactive approval unless in `full_access` mode) |
-| `run_command` | Runs local PowerShell or Git commands and returns exit code / stdout / stderr (each call needs overlay approval unless in Full Access) |
 
 ### ⚡ Quick Start (Zero-Friction Auto-Bootstrap)
 

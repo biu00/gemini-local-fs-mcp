@@ -247,10 +247,11 @@ if ($PopupNow) {
 
 Write-Host ""
 Write-Host "======================================================================" -ForegroundColor Green
-Write-Host "  ✅ Gemini LocalFS MCP v0.1.1 (Experimental) 已后台静默启动！" -ForegroundColor Green
+Write-Host "  ✅ Gemini LocalFS MCP v0.2.0 (Workbench) 已后台静默启动！" -ForegroundColor Green
 Write-Host "======================================================================" -ForegroundColor Green
 Write-Host "  • Gemini 绑定入口 : $PublicOrigin/mcp" -ForegroundColor Yellow
 Write-Host "  • 一次性授权 PIN  : $CurrentPinDisplay" -ForegroundColor Yellow
+Write-Host "  • Gemini 常驻药丸 : 切到 Gemini 窗口自动浮现，点开即可切目录/切权限/一键撤销/重启，告别终端" -ForegroundColor Magenta
 Write-Host "  • 本机安全管理台  : http://127.0.0.1:$AdminPort (仅本机可见，可切权限/刷新 PIN)" -ForegroundColor Cyan
 Write-Host "  • 开机自启状态    : $(if ($NoAutostart) { '未启用' } else { '已启用 (开机零黑框自动运行)' })" -ForegroundColor White
 Write-Host "  • 停止后台服务    : 运行 .\stop.ps1（加 -RemoveAutostart 取消开机自启）" -ForegroundColor Gray
