@@ -1,0 +1,24 @@
+{
+  "name": "gemini-local-fs-mcp",
+  "version": "0.1.0",
+  "description": "Experimental Google-compliant Local Filesystem MCP Server for Gemini Web & Windows Desktop (Streamable HTTP + OAuth 2.1 + 3-Tier Floating Overlay)",
+  "type": "module",
+  "main": "server.mjs",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "start": "powershell -NoProfile -ExecutionPolicy Bypass -File ./start.ps1",
+    "stop": "powershell -NoProfile -ExecutionPolicy Bypass -File ./stop.ps1"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "gemini",
+    "filesystem",
+    "oauth2",
+    "tailscale-funnel",
+    "windows"
+  ],
+  "license": "MIT"
+}

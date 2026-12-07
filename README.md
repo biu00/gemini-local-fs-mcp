@@ -1,0 +1,194 @@
+<div align="center">
+
+# 🛡️ Gemini LocalFS MCP
+
+**100% Google-Compliant Local Filesystem MCP Server for Gemini Web & Windows Desktop (Spark / Connected Apps)**
+
+**专为 Gemini 官方网页端 & Windows 客户端（Spark / 关联应用）打造的 100% 合规本地文件 MCP 工具**
+
+[![Version](https://img.shields.io/badge/Version-0.1.0--experimental-orange.svg)](#)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![Node.js](https://img.shields.io/badge/Node.js-18%2B%20(Zero%20Deps)-339933.svg)](https://nodejs.org/)
+[![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%2B%20OAuth%202.1-6366f1.svg)](https://modelcontextprotocol.io/)
+[![Platform](https://img.shields.io/badge/Platform-Windows-0078d4.svg)](#)
+
+[**简体中文**](#简体中文) | [**English**](#english)
+
+</div>
+
+---
+
+<a id="简体中文"></a>
+
+## 🇨🇳 简体中文
+
+### ✨ 项目简介
+
+**Gemini LocalFS MCP** 是一个零外部依赖的本地文件系统 MCP 服务器，通过 Gemini 官方原生的 **「关联应用 → 自定义 MCP 服务器」** 通道，让 **Gemini 网页端** 与 **Gemini Windows 客户端** 安全、合规地读取、搜索、创建与局部编辑你电脑上的本地文件。
+
+> **为什么安全合规？**
+> 本项目**不提取 Cookie、不逆向接口、不注入网页 DOM、不修改客户端**，100% 遵循 Google 官方公开的 **MCP Streamable HTTP + OAuth 2.1（PKCE + 动态注册）** 规范，账号零封禁风险。*(注：当前为 `v0.1.0` 实验性质早期版本，欢迎反馈改进)*
+
+### 🚀 核心特性
+
+- **100% 零依赖 Node.js 实现**：无需 `npm install`，直接运行在原生 Node.js 18+ 上。
+- **完整 OAuth 2.1 安全握手**：内置 RFC 9728（受保护资源发现）、RFC 8414（授权服务器发现）、RFC 7591（动态客户端注册 + Google 官方回调域名白名单）、PKCE S256 强制校验、Refresh Token 轮换与 **一次性 6 位 PIN 授权（用后即焚 + 防爆破锁定）**。
+- **Tailscale Funnel 永久固定域名**：免费自动分配 `https://<你的设备>.<tailnet>.ts.net/mcp` 固定 HTTPS 入口，在 Gemini 中绑定一次即可长期复用，配合本地 **AES-256-GCM 加密持久化**，重启电脑无需重复绑定。
+- **三档权限模型 + Windows 悬浮审批弹窗**：
+  - 🔒 **只读模式 (`read_only`)**：仅允许读取主工作区，任何写入或越界操作均需人工审批；
+  - ⚖️ **自主处理 (`auto_workspace`，默认)**：主工作区内自由读写，访问工作区外路径时自动弹出审批卡片（支持单次放行 / 信任该目录 / 拒绝）；
+  - 🔓 **完全放行 (`full_access`)**：工作区及额外信任目录外也可放行，但仍保留系统硬禁区防护。
+- **多道防误删 / 防逃逸安全锁**：
+  - 强制隔离系统敏感目录（`C:\Windows`、`.ssh`、`.aws`、浏览器配置目录、本服务自身目录等）；
+  - 修改/覆写文件前自动备份到 `.data/backups/`；
+  - 删除文件不会永久清空，而是移入 `.data/trash/` 回收站；
+  - 内置独立本机管理台（仅绑定 `127.0.0.1:8788`，物理隔离绝不暴露公网）及 Windows WPF 悬浮选项卡（[overlay.ps1](./overlay.ps1)）。
+
+### 🏗️ 架构一览
+
+```text
+Gemini 网页端 / Windows 客户端 (Connected Apps / Spark)
+        │  官方标准 MCP Streamable HTTP + OAuth 2.1 (HTTPS)
+        ▼
+Tailscale Funnel (https://<device>.<tailnet>.ts.net/mcp)
+        │  仅转发本地 127.0.0.1:8787
+        ▼
+server.mjs (零依赖 Node.js MCP + OAuth 2.1 + 沙箱策略引擎)
+   ├── 127.0.0.1:8787  ──▶ 对外 MCP / OAuth 端点
+   └── 127.0.0.1:8788  ──▶ 本机物理隔离管理台 ◀── overlay.ps1 (Windows 悬浮审批窗)
+        │
+        ▼
+你的授权工作区目录 (自动备份 .data/backups/ · 回收站 .data/trash/)
+```
+
+### 📦 提供的 MCP 工具
+
+| 工具名 | 功能说明 |
+|---|---|
+| `open_permission_panel` | 打开交互式三档权限控制与实时审批面板 |
+| `get_workspace_info` | 查看当前授权工作区、权限档位与安全限制 |
+| `list_directory` | 列出目录内容（支持递归浏览） |
+| `read_file` | 读取文本文件内容（支持按行号范围分页读取） |
+| `write_file` | 创建、覆盖或追加写入文件（覆写前自动备份） |
+| `edit_file` | 精准局部文本替换（修改前自动备份） |
+| `delete_file` | 安全删除文件（移入 `.data/trash/` 回收站） |
+| `search_files` | 按文件名或文本内容关键词搜索目录 |
+
+### ⚡ 快速开始（3 步）
+
+#### 环境要求
+- Windows 10 / 11
+- [Node.js](https://nodejs.org/) 18+
+- [Tailscale](https://tailscale.com/) 客户端（免费个人账号即可，已登录并处于 `Connected` 状态，并在 Tailscale 后台启用 Funnel）
+
+#### 步骤 1：克隆仓库并准备配置
+```powershell
+git clone <your-repo-url>
+cd local-fs-mcp
+```
+*(可选)* 复制 `config.example.json` 为 `config.json` 并修改 `workspaceDir` 为你想授权的目录（默认首次运行 `.\start.ps1` 会自动生成 `config.json` 并自动读取你的 Tailscale 域名）。
+
+#### 步骤 2：一键启动服务与悬浮审批窗
+```powershell
+.\start.ps1
+```
+- 脚本会后台静默启动 `server.mjs` + `overlay.ps1` 悬浮窗 + `tailscale funnel --bg 8787`，并默认配置开机无感自启（如不需要开机自启，请运行 `.\start.ps1 -NoAutostart`）。
+- 记下终端面板直接打印的 **Gemini 绑定入口**（如 `https://your-pc.tailxxxx.ts.net/mcp`）与 **一次性 6 位授权 PIN**（后续也可随时在本机浏览器打开 `http://127.0.0.1:8788` 查看或刷新 PIN）。
+
+#### 步骤 3：在 Gemini 中绑定 MCP 服务器
+1. 打开 **Gemini 网页端** 或 **Gemini Windows 客户端**；
+2. 进入 **自定义 → 关联应用 → `+ 自定义` → 连接到 MCP 服务器**；
+3. 填入你的 `https://your-pc.tailxxxx.ts.net/mcp`（**其他设置留空即可**），点击下一步；
+4. 在弹出的授权页面输入 **6 位 PIN** 并点击确认授权；
+5. 绑定一次后，**网页端与客户端自动同步生效**！
+
+#### 停止与卸载自启
+```powershell
+# 停止后台服务与 Tailscale Funnel 转发
+.\stop.ps1
+
+# 停止服务并同时移除开机自启
+.\stop.ps1 -RemoveAutostart
+```
+
+### ⚠️ 注意事项
+- **不要把 `.data/` 和 `config.json` 提交到公开仓库**（已在 `.gitignore` 中自动忽略）。
+- 如果使用代理软件的 **TUN 模式**，请将 `100.64.0.0/10` 与 `*.ts.net` 加入代理直连/绕过规则，避免与 Tailscale 路由冲突。
+
+---
+
+<a id="english"></a>
+
+## 🇬🇧 English
+
+### ✨ Overview
+
+**Gemini LocalFS MCP** is a zero-dependency local filesystem MCP server built specifically for **Google Gemini Web** and the **Gemini Windows Desktop App (Spark / Connected Apps)**. It lets Gemini safely read, search, create, and edit local files through Google's official custom MCP connector.
+
+> **100% Google ToS Compliant:**
+> No cookie extraction, no reverse-engineered APIs, no browser DOM injection, and no client patching. It speaks standard **MCP Streamable HTTP + OAuth 2.1 (PKCE + Dynamic Client Registration)** directly through Gemini's official Connected Apps interface. *(Note: Current release `v0.1.0` is an experimental early build.)*
+
+### 🚀 Features
+
+- **Zero External Dependencies**: Pure Node.js (18+) using built-in modules only — no `npm install` needed.
+- **Full OAuth 2.1 Security Stack**: Implements RFC 9728 (Protected Resource Metadata), RFC 8414 (Authorization Server Metadata), RFC 7591 (Dynamic Client Registration with Google callback allowlist), mandatory PKCE S256, Refresh Token Rotation, and a **one-time 6-digit PIN consent gate** (auto-burned after single use + brute-force lockout).
+- **Permanent HTTPS via Tailscale Funnel**: Uses your free Tailscale Funnel domain (`https://<device>.<tailnet>.ts.net/mcp`) with **AES-256-GCM encrypted token persistence**, so you only bind once in Gemini and stay connected across reboots.
+- **3-Tier Permission Modes + Windows Floating Approval Overlay**:
+  - 🔒 **Read-Only (`read_only`)**: Read-only inside workspace; writes or external paths require approval.
+  - ⚖️ **Auto Workspace (`auto_workspace`, default)**: Autonomous read/write inside workspace; accessing paths outside triggers an interactive approval card (Allow Once / Trust Directory / Deny).
+  - 🔓 **Full Access (`full_access`)**: Streamlined access with hard-blocked system/credential directories always protected.
+- **Built-in Safety Nets**:
+  - Hard-blocks sensitive paths (`C:\Windows`, `.ssh`, `.aws`, browser profiles, and this server's own directory to prevent self-modification).
+  - Auto-backups to `.data/backups/` before overwriting or editing files.
+  - Soft-delete moves files to `.data/trash/` instead of permanent deletion.
+  - Localhost-only admin console (`127.0.0.1:8788`, never exposed via Funnel) + native Windows WPF floating overlay ([overlay.ps1](./overlay.ps1)).
+
+### 📦 Available MCP Tools
+
+| Tool | Description |
+|---|---|
+| `open_permission_panel` | Opens the interactive 3-tier permission & approval control panel |
+| `get_workspace_info` | Returns workspace path, active permission mode, and safety limits |
+| `list_directory` | Lists directory entries (supports recursive listing) |
+| `read_file` | Reads text files with optional line-range slicing |
+| `write_file` | Creates, overwrites, or appends files (auto-backup before overwrite) |
+| `edit_file` | Performs exact targeted text replacement (auto-backup before edit) |
+| `delete_file` | Soft-deletes a file by moving it into `.data/trash/` |
+| `search_files` | Searches workspace files by filename or text content |
+
+### ⚡ Quick Start
+
+#### Prerequisites
+- Windows 10 / 11
+- [Node.js](https://nodejs.org/) 18+
+- [Tailscale](https://tailscale.com/) desktop client (free Personal plan, signed in & connected, with Funnel enabled in your Tailscale admin console)
+
+#### 1. Clone the repository
+```powershell
+git clone <your-repo-url>
+cd local-fs-mcp
+```
+*(Optional)* Copy `config.example.json` to `config.json` and customize `workspaceDir`. If omitted, `start.ps1` automatically creates `config.json` and detects your Tailscale Funnel hostname on first launch.
+
+#### 2. Start the server & floating overlay
+```powershell
+.\start.ps1
+```
+*(Use `.\start.ps1 -NoAutostart` if you do not want Windows startup autolaunch.)*
+
+#### 3. Connect in Gemini
+1. Open **Gemini Web** (`gemini.google.com`) or the **Gemini Windows Desktop App**.
+2. Go to **Customize → Connected Apps → `+ Custom` → Connect to MCP server**.
+3. Enter `https://<your-device>.<tailnet>.ts.net/mcp` (leave OAuth Client ID/Secret blank for automatic DCR) and click **Next**.
+4. Enter the **6-digit one-time PIN** (printed directly in the `start.ps1` startup banner, or viewable anytime at `http://127.0.0.1:8788`) on the authorization page and confirm.
+5. Once connected, it syncs automatically across both Gemini Web and Desktop!
+
+#### Stop / Remove Autostart
+```powershell
+.\stop.ps1
+.\stop.ps1 -RemoveAutostart
+```
+
+### 📄 License
+
+MIT License — see [LICENSE](./LICENSE).

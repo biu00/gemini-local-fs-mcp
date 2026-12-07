@@ -1,0 +1,7 @@
+.data/
+config.json
+cloudflared.exe
+launch-silent.vbs
+备份副本/
+*.log
+*.zip

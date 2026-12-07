@@ -1,0 +1,3399 @@
+import http from "node:http";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const SERVER_REAL_DIR = fs.realpathSync(__dirname);
+
+// ============================================================
+// 1. Configuration & Protected System Storage
+// ============================================================
+const DATA_DIR = process.env.MCP_DATA_DIR
+  ? path.resolve(process.env.MCP_DATA_DIR)
+  : path.join(SERVER_REAL_DIR, ".data");
+const BACKUP_DIR = path.join(DATA_DIR, "backups");
+const TRASH_DIR = path.join(DATA_DIR, "trash");
+const MASTER_KEY_PATH = path.join(DATA_DIR, "master.key");
+const OAUTH_STATE_PATH = path.join(DATA_DIR, "oauth-state.enc");
+const POLICY_STATE_PATH = path.join(DATA_DIR, "policy-state.enc");
+const SERVER_LOG_PATH = path.join(DATA_DIR, "server.log");
+const OVERLAY_TOKEN_PATH = path.join(DATA_DIR, "overlay.token");
+
+for (const dir of [DATA_DIR, BACKUP_DIR, TRASH_DIR]) {
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+}
+
+function appendRotatingLog(level, args) {
+  try {
+    if (fs.existsSync(SERVER_LOG_PATH)) {
+      const st = fs.statSync(SERVER_LOG_PATH);
+      if (st.size > 1024 * 1024) {
+        const tail = fs.readFileSync(SERVER_LOG_PATH, "utf8").slice(-512 * 1024);
+        fs.writeFileSync(SERVER_LOG_PATH, tail, "utf8");
+      }
+    }
+    const line = `[${new Date().toISOString()}] [${level}] ${args
+      .map((a) => (typeof a === "string" ? a : JSON.stringify(a)))
+      .join(" ")}\n`;
+    fs.appendFileSync(SERVER_LOG_PATH, line, "utf8");
+  } catch {
+    // ignore logging failure
+  }
+}
+
+const origLog = console.log.bind(console);
+const origWarn = console.warn.bind(console);
+const origErr = console.error.bind(console);
+console.log = (...args) => {
+  appendRotatingLog("INFO", args);
+  origLog(...args);
+};
+console.warn = (...args) => {
+  appendRotatingLog("WARN", args);
+  origWarn(...args);
+};
+console.error = (...args) => {
+  appendRotatingLog("ERROR", args);
+  origErr(...args);
+};
+
+function getOrCreateMasterKey() {
+  if (fs.existsSync(MASTER_KEY_PATH)) {
+    const buf = fs.readFileSync(MASTER_KEY_PATH);
+    if (buf.length === 32) return buf;
+  }
+  const key = crypto.randomBytes(32);
+  fs.writeFileSync(MASTER_KEY_PATH, key, { mode: 0o600 });
+  return key;
+}
+
+const MASTER_KEY = getOrCreateMasterKey();
+
+function saveEncryptedJson(filePath, data) {
+  try {
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv("aes-256-gcm", MASTER_KEY, iv);
+    const plaintext = Buffer.from(JSON.stringify(data), "utf8");
+    const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    const payload = Buffer.concat([iv, tag, encrypted]);
+    const tmp = `${filePath}.tmp`;
+    fs.writeFileSync(tmp, payload, { mode: 0o600 });
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    console.error(`[Storage] 加密保存状态失败: ${err.message}`);
+  }
+}
+
+function loadEncryptedJson(filePath) {
+  if (!fs.existsSync(filePath)) return null;
+  try {
+    const payload = fs.readFileSync(filePath);
+    if (payload.length < 28) return null;
+    const iv = payload.subarray(0, 12);
+    const tag = payload.subarray(12, 28);
+    const encrypted = payload.subarray(28);
+    const decipher = crypto.createDecipheriv("aes-256-gcm", MASTER_KEY, iv);
+    decipher.setAuthTag(tag);
+    const decrypted = Buffer.concat([decipher.update(encrypted), decipher.final()]);
+    return JSON.parse(decrypted.toString("utf8"));
+  } catch (err) {
+    console.error(`[Storage] 解密读取状态失败 (将重新初始化): ${err.message}`);
+    return null;
+  }
+}
+
+function detectTailscaleOrigin() {
+  const candidates = [
+    "C:\\Program Files\\Tailscale\\tailscale.exe",
+    "tailscale",
+  ];
+  for (const bin of candidates) {
+    try {
+      const out = execFileSync(bin, ["status", "--json"], {
+        encoding: "utf8",
+        timeout: 3000,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      const parsed = JSON.parse(out);
+      const dnsName = String(parsed?.Self?.DNSName || "").replace(/\.$/, "");
+      if (dnsName) return `https://${dnsName}`;
+    } catch {
+      // ignore if tailscale CLI unavailable in current environment
+    }
+  }
+  return "";
+}
+
+function generateSecurePin() {
+  return String(crypto.randomInt(100000, 1000000));
+}
+
+function loadConfig() {
+  const configPath = path.join(SERVER_REAL_DIR, "config.json");
+  let fileCfg = {};
+  if (fs.existsSync(configPath)) {
+    try {
+      fileCfg = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    } catch (err) {
+      console.error(`[Config] 读取 config.json 失败: ${err.message}`);
+    }
+  }
+
+  const rawWs =
+    process.env.MCP_WORKSPACE ||
+    fileCfg.workspaceDir ||
+    path.join(SERVER_REAL_DIR, "..", "workspace");
+  const workspaceDir = process.env.MCP_WORKSPACE
+    ? path.resolve(process.env.MCP_WORKSPACE)
+    : path.isAbsolute(rawWs)
+      ? path.resolve(rawWs)
+      : path.resolve(SERVER_REAL_DIR, rawWs);
+  const port = Number(process.env.MCP_PORT || fileCfg.port || 8787);
+  const adminPort = Number(process.env.MCP_ADMIN_PORT || fileCfg.adminPort || 8788);
+  const host = "127.0.0.1"; // 强制仅绑定本机回环地址，杜绝局域网直接暴露
+  const maxFileBytes = Number(fileCfg.maxFileBytes || 2 * 1024 * 1024);
+  const defaultPermissionMode = ["read_only", "auto_workspace", "full_access"].includes(
+    fileCfg.defaultPermissionMode
+  )
+    ? fileCfg.defaultPermissionMode
+    : "auto_workspace";
+
+  const rawOrigin = (
+    process.env.MCP_PUBLIC_ORIGIN ||
+    fileCfg.publicOrigin ||
+    detectTailscaleOrigin() ||
+    `http://127.0.0.1:${port}`
+  )
+    .trim()
+    .replace(/\/+$/, "");
+
+  const allowedRedirectHosts = new Set([
+    "oauth-redirect.googleusercontent.com",
+    "oauth-redirect-sandbox.googleusercontent.com",
+    "oauth-redirect-test.googleusercontent.com",
+    "vertexaisearch.cloud.google.com",
+    ...(Array.isArray(fileCfg.allowedRedirectHosts) ? fileCfg.allowedRedirectHosts : []),
+  ]);
+
+  const initialPin =
+    process.env.MCP_PIN && /^\d{6}$/.test(process.env.MCP_PIN)
+      ? process.env.MCP_PIN
+      : generateSecurePin();
+
+  return {
+    workspaceDir,
+    port,
+    adminPort,
+    host,
+    maxFileBytes,
+    defaultPermissionMode,
+    publicOrigin: rawOrigin,
+    allowedRedirectHosts,
+    initialPin,
+  };
+}
+
+const CONFIG = loadConfig();
+
+if (!fs.existsSync(CONFIG.workspaceDir)) {
+  fs.mkdirSync(CONFIG.workspaceDir, { recursive: true });
+}
+const WORKSPACE_REAL = fs.realpathSync(CONFIG.workspaceDir);
+if (
+  WORKSPACE_REAL.toLowerCase() === SERVER_REAL_DIR.toLowerCase() ||
+  path.resolve(WORKSPACE_REAL).toLowerCase().startsWith(path.resolve(DATA_DIR).toLowerCase())
+) {
+  throw new Error(
+    "安全配置错误：禁止将 MCP 服务器源码根目录本身或 .data 设为工作区，请使用独立目录（如 ../workspace 或 ./workspace）"
+  );
+}
+
+// ============================================================
+// 2. Cryptographic Helpers & Bounded Maps (DoS Protection)
+// ============================================================
+function safeEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) {
+    // 保持恒定长度哈希比较，防止长度时序侧信道
+    const hA = crypto.createHash("sha256").update(bufA).digest();
+    const hB = crypto.createHash("sha256").update(bufB).digest();
+    crypto.timingSafeEqual(hA, hB);
+    return false;
+  }
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function setBoundedMap(map, key, value, maxEntries = 200) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > maxEntries) {
+    const oldestKey = map.keys().next().value;
+    map.delete(oldestKey);
+  }
+}
+
+// Per-IP & Global Sliding Window Rate Limiter
+const rateBuckets = new Map();
+function checkRateLimit(bucketKey, limit, windowMs) {
+  const now = Date.now();
+  let entry = rateBuckets.get(bucketKey);
+  if (!entry || entry.resetAt <= now) {
+    entry = { count: 0, resetAt: now + windowMs };
+    setBoundedMap(rateBuckets, bucketKey, entry, 1000);
+  }
+  entry.count += 1;
+  return entry.count <= limit;
+}
+
+function getClientKey(req) {
+  const cfIp = String(req.headers["cf-connecting-ip"] || "").trim();
+  const xff = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
+  return cfIp || xff || req.socket.remoteAddress || "local";
+}
+
+// ============================================================
+// 3. Three-Tier Permission Engine & Hard Sandbox Guard
+// ============================================================
+// 256-bit 仅注入给 UI iframe (ui://) 与本地 8788 管理台的防伪造密钥（LLM 永远不可见）
+const UI_CAPABILITY_SECRET = crypto.randomBytes(32).toString("base64url");
+const LOCAL_ADMIN_CSRF = crypto.randomBytes(24).toString("base64url");
+const OVERLAY_SECRET = crypto.randomBytes(24).toString("hex");
+
+// 原生悬浮窗实时唤醒状态 (Long-polling wake queue)
+let overlaySeq = 1;
+let lastOverlayEvent = "init";
+let lastOverlayPollAt = 0;
+const overlayPollWaiters = new Set();
+// 挂起等待用户在输入框上方点击放行的工具调用队列: approvalId -> Set<{ resolve }>
+const approvalWaiters = new Map();
+
+function isOverlayDaemonOnline() {
+  return overlayPollWaiters.size > 0 || Date.now() - lastOverlayPollAt < 20_000;
+}
+
+function notifyOverlay(eventType = "update", focusApprovalId = "") {
+  overlaySeq += 1;
+  lastOverlayEvent = eventType;
+  const payload = JSON.stringify({
+    ok: true,
+    seq: overlaySeq,
+    event: eventType,
+    snapshot: getPanelSnapshot(focusApprovalId, false),
+  });
+  for (const waiter of overlayPollWaiters) {
+    clearTimeout(waiter.timer);
+    try {
+      waiter.res.writeHead(200, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+      });
+      waiter.res.end(payload);
+    } catch {}
+  }
+  overlayPollWaiters.clear();
+}
+
+function resolveApprovalWaiters(approvalId, decision) {
+  const set = approvalWaiters.get(approvalId);
+  if (!set) return;
+  approvalWaiters.delete(approvalId);
+  for (const fn of set) {
+    try {
+      fn(decision);
+    } catch {}
+  }
+}
+
+function waitForApprovalDecision(approvalId, timeoutMs = 55_000) {
+  return new Promise((resolve) => {
+    let set = approvalWaiters.get(approvalId);
+    if (!set) {
+      set = new Set();
+      approvalWaiters.set(approvalId, set);
+    }
+    const onDecision = (decision) => {
+      clearTimeout(timer);
+      resolve(decision);
+    };
+    const timer = setTimeout(() => {
+      set.delete(onDecision);
+      if (set.size === 0) approvalWaiters.delete(approvalId);
+      resolve("timeout");
+    }, timeoutMs);
+    set.add(onDecision);
+  });
+}
+
+const PERMISSION_MODES = {
+  read_only: {
+    id: "read_only",
+    label: "只读模式",
+    desc: "工作区内仅允许读取与搜索；任何写入/修改/删除及跨出工作区的访问均需手动审批。",
+  },
+  auto_workspace: {
+    id: "auto_workspace",
+    label: "自主处理",
+    desc: "工作区与信任目录内允许自动读写（写前自动备份、删入回收站）；工作区外路径需手动审批。",
+  },
+  full_access: {
+    id: "full_access",
+    label: "完全放行",
+    desc: "工作区内外的常规文件读写均自动放行（底层仍硬锁死 MCP 自身源码、系统目录与高危私钥区）。",
+  },
+};
+
+const savedPolicy = loadEncryptedJson(POLICY_STATE_PATH);
+let currentPermissionMode =
+  savedPolicy?.mode && PERMISSION_MODES[savedPolicy.mode]
+    ? savedPolicy.mode
+    : CONFIG.defaultPermissionMode;
+
+// 会话内用户手动点击“信任此目录”授权的额外目录集合 (realPath -> { path, addedAt })
+const trustedDirs = new Map();
+// 单次或短期放行通行证 (key -> { realPath, allowWrite, expiresAt, remainingUses })
+const oneTimeGrants = new Map();
+// 待审批队列 (approvalId -> { id, toolName, isWrite, targetPath, realCheckPath, reason, summary, status, createdAt, expiresAt })
+const pendingApprovals = new Map();
+// 最近审计日志
+const auditLogs = [];
+
+function persistPolicyState() {
+  saveEncryptedJson(POLICY_STATE_PATH, {
+    mode: currentPermissionMode,
+    updatedAt: Date.now(),
+  });
+}
+
+function pushAuditLog(entry) {
+  auditLogs.unshift({
+    time: new Date().toISOString(),
+    ...entry,
+  });
+  if (auditLogs.length > 80) auditLogs.length = 80;
+}
+
+function isInsideDir(targetPath, rootDir) {
+  const normRoot = path.resolve(rootDir).toLowerCase();
+  const normTarget = path.resolve(targetPath).toLowerCase();
+  if (normTarget === normRoot) return true;
+  const prefix = normRoot.endsWith(path.sep) ? normRoot : normRoot + path.sep;
+  return normTarget.startsWith(prefix);
+}
+
+const WINDOWS_RESERVED_NAMES = new Set([
+  "con",
+  "prn",
+  "aux",
+  "nul",
+  "com1",
+  "com2",
+  "com3",
+  "com4",
+  "com5",
+  "com6",
+  "com7",
+  "com8",
+  "com9",
+  "lpt1",
+  "lpt2",
+  "lpt3",
+  "lpt4",
+  "lpt5",
+  "lpt6",
+  "lpt7",
+  "lpt8",
+  "lpt9",
+]);
+
+const USER_HOME = os.homedir();
+const HARD_BLOCKED_BOTH_DIRS = [
+  SERVER_REAL_DIR, // 绝对禁止读写 MCP 服务器自身目录，彻底杜绝自篡改 RCE 与密钥泄露
+  path.join(USER_HOME, ".ssh"),
+  path.join(USER_HOME, ".gnupg"),
+  path.join(USER_HOME, ".aws"),
+  path.join(USER_HOME, ".kube"),
+  path.join(USER_HOME, ".gemini"),
+  path.join(USER_HOME, "AppData", "Local", "Tailscale"),
+];
+
+const HARD_BLOCKED_WRITE_DIRS = [
+  "C:\\Windows",
+  "C:\\Program Files",
+  "C:\\Program Files (x86)",
+  "C:\\ProgramData",
+  "C:\\System Volume Information",
+  "C:\\$Recycle.Bin",
+];
+
+function assertNotHardBlocked(rawInput, candidateAbs, resolvedRealProbe, isWrite) {
+  if (typeof rawInput !== "string" || rawInput.includes("\u0000")) {
+    throw new Error("安全拦截：路径包含非法控制字符");
+  }
+
+  // 拦截 NTFS Alternate Data Streams (除盘符第 2 位冒号外禁止任何冒号)
+  const strippedDrive = candidateAbs.replace(/^[a-zA-Z]:/, "");
+  if (strippedDrive.includes(":")) {
+    throw new Error("安全拦截：禁止访问 NTFS 交换数据流 (ADS)");
+  }
+
+  // 拦截 Windows 保留设备名 (CON, NUL, COM1 等)
+  const segments = candidateAbs.split(/[\\/]+/).filter(Boolean);
+  for (const seg of segments) {
+    const base = seg.split(".")[0].toLowerCase();
+    if (WINDOWS_RESERVED_NAMES.has(base)) {
+      throw new Error(`安全拦截：禁止访问系统保留设备名 (${seg})`);
+    }
+  }
+
+  // 对字面绝对路径和已解析的真实物理路径双重执行禁区检查
+  for (const checkPath of [candidateAbs, resolvedRealProbe]) {
+    if (!checkPath) continue;
+
+    for (const blockedDir of HARD_BLOCKED_BOTH_DIRS) {
+      if (isInsideDir(checkPath, blockedDir)) {
+        const isAllowedSubWorkspace =
+          blockedDir === SERVER_REAL_DIR &&
+          WORKSPACE_REAL.toLowerCase() !== SERVER_REAL_DIR.toLowerCase() &&
+          isInsideDir(WORKSPACE_REAL, SERVER_REAL_DIR) &&
+          !isInsideDir(WORKSPACE_REAL, DATA_DIR) &&
+          isInsideDir(checkPath, WORKSPACE_REAL) &&
+          !isInsideDir(checkPath, DATA_DIR);
+        if (!isAllowedSubWorkspace) {
+          throw new Error(
+            "安全红线拦截：该目录属于受保护的核心安全禁区（含 MCP 服务自身或系统密钥区），禁止任何访问"
+          );
+        }
+      }
+    }
+
+    const lowerParts = checkPath.toLowerCase().split(/[\\/]+/);
+    // 禁止写入任何仓库的 .git 目录（防 Git Hooks / Config RCE）
+    if (isWrite && lowerParts.includes(".git")) {
+      throw new Error("安全红线拦截：禁止修改 .git 元数据与钩子目录");
+    }
+
+    if (isWrite) {
+      for (const sysDir of HARD_BLOCKED_WRITE_DIRS) {
+        if (isInsideDir(checkPath, sysDir)) {
+          throw new Error("安全红线拦截：禁止修改操作系统核心目录");
+        }
+      }
+      // 禁止直接将磁盘根目录本身作为文件覆写
+      if (/^[a-zA-Z]:\\?$/.test(checkPath)) {
+        throw new Error("安全红线拦截：禁止直接修改磁盘根目录");
+      }
+    }
+  }
+}
+
+function resolveRealTargetPath(candidateAbs) {
+  let probe = candidateAbs;
+  const tailSegments = [];
+  while (!fs.existsSync(probe)) {
+    const parent = path.dirname(probe);
+    if (parent === probe) break;
+    tailSegments.unshift(path.basename(probe));
+    probe = parent;
+  }
+  const realProbe = fs.existsSync(probe) ? fs.realpathSync(probe) : probe;
+  const effectiveTarget =
+    tailSegments.length > 0 ? path.join(realProbe, ...tailSegments) : realProbe;
+  return { realProbe, effectiveTarget };
+}
+
+function isInsideAuthorizedZone(effectiveTarget) {
+  if (isInsideDir(effectiveTarget, WORKSPACE_REAL)) return true;
+  for (const dir of trustedDirs.keys()) {
+    if (isInsideDir(effectiveTarget, dir)) return true;
+  }
+  return false;
+}
+
+function consumeMatchingGrant(effectiveTarget, isWrite) {
+  const now = Date.now();
+  const normKey = path.resolve(effectiveTarget).toLowerCase();
+  for (const [id, grant] of oneTimeGrants.entries()) {
+    if (grant.expiresAt <= now || grant.remainingUses <= 0) {
+      oneTimeGrants.delete(id);
+      continue;
+    }
+    if (grant.normPath === normKey && (!isWrite || grant.allowWrite)) {
+      grant.remainingUses -= 1;
+      if (grant.remainingUses <= 0) {
+        oneTimeGrants.delete(id);
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+class ApprovalRequiredError extends Error {
+  constructor(approval) {
+    super(`需要用户审批放行 (#${approval.id})`);
+    this.name = "ApprovalRequiredError";
+    this.approval = approval;
+  }
+}
+
+function createOrReuseApproval({ toolName, isWrite, targetPath, reason, summary }) {
+  const now = Date.now();
+  const normTarget = path.resolve(targetPath).toLowerCase();
+  for (const existing of pendingApprovals.values()) {
+    if (
+      existing.status === "pending" &&
+      existing.expiresAt > now &&
+      existing.normTarget === normTarget &&
+      existing.isWrite === isWrite &&
+      existing.toolName === toolName
+    ) {
+      return existing;
+    }
+  }
+
+  const id = `APR-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
+  const approval = {
+    id,
+    toolName,
+    isWrite,
+    targetPath,
+    parentDir: fs.existsSync(targetPath) && fs.statSync(targetPath).isDirectory()
+      ? targetPath
+      : path.dirname(targetPath),
+    normTarget,
+    reason,
+    summary,
+    status: "pending",
+    createdAt: now,
+    expiresAt: now + 10 * 60 * 1000,
+  };
+  setBoundedMap(pendingApprovals, id, approval, 100);
+  pushAuditLog({
+    type: "approval_requested",
+    id,
+    tool: toolName,
+    path: targetPath,
+    reason,
+  });
+  console.log(`[审批挂起] #${id} | 工具: ${toolName} | 路径: ${targetPath} | 原因: ${reason}`);
+  return approval;
+}
+
+function authorizeFileAccess({ userPath = ".", isWrite = false, toolName, summary = "" }) {
+  if (typeof userPath !== "string" || userPath.trim() === "") {
+    userPath = ".";
+  }
+  const candidate = path.isAbsolute(userPath)
+    ? path.resolve(userPath)
+    : path.resolve(WORKSPACE_REAL, userPath);
+
+  const { realProbe, effectiveTarget } = resolveRealTargetPath(candidate);
+
+  // 第一关：绝对安全红线（任何模式、任何审批均不可逾越）
+  assertNotHardBlocked(userPath, candidate, effectiveTarget, isWrite);
+
+  // 第二关：检查是否已有用户刚刚点过批准的单次通行证
+  if (consumeMatchingGrant(effectiveTarget, isWrite)) {
+    return effectiveTarget;
+  }
+
+  const inZone = isInsideAuthorizedZone(effectiveTarget);
+
+  // 第三关：根据当前三档权限选项卡判定
+  if (currentPermissionMode === "full_access") {
+    return effectiveTarget;
+  }
+
+  if (currentPermissionMode === "auto_workspace") {
+    if (inZone) {
+      return effectiveTarget;
+    }
+    const approval = createOrReuseApproval({
+      toolName,
+      isWrite,
+      targetPath: effectiveTarget,
+      reason: `目标路径位于默认工作区 (${WORKSPACE_REAL}) 之外`,
+      summary,
+    });
+    throw new ApprovalRequiredError(approval);
+  }
+
+  // currentPermissionMode === "read_only"
+  if (!isWrite && inZone) {
+    return effectiveTarget;
+  }
+
+  const reason = !inZone
+    ? `当前为「只读模式」且路径位于工作区之外`
+    : `当前为「只读模式」，禁止自动执行写入/修改/删除操作`;
+  const approval = createOrReuseApproval({
+    toolName,
+    isWrite,
+    targetPath: effectiveTarget,
+    reason,
+    summary,
+  });
+  throw new ApprovalRequiredError(approval);
+}
+
+// ============================================================
+// 4. Safe File Helpers & Tool Implementations
+// ============================================================
+function formatDisplayPath(absPath) {
+  if (isInsideDir(absPath, WORKSPACE_REAL)) {
+    const rel = path.relative(WORKSPACE_REAL, absPath);
+    return rel === "" ? "." : rel.replace(/\\/g, "/");
+  }
+  return absPath;
+}
+
+function safeBackupPathSegment(absPath) {
+  if (isInsideDir(absPath, WORKSPACE_REAL)) {
+    return path.join("workspace", path.relative(WORKSPACE_REAL, absPath));
+  }
+  return path.join("external", absPath.replace(/^([a-zA-Z]):/, "drive_$1"));
+}
+
+function backupFileIfExists(absPath) {
+  if (!fs.existsSync(absPath)) return null;
+  const lstat = fs.lstatSync(absPath);
+  if (!lstat.isFile()) return null;
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const relSeg = safeBackupPathSegment(absPath);
+  const backupPath = path.join(BACKUP_DIR, `${relSeg}.${stamp}.bak`);
+  fs.mkdirSync(path.dirname(backupPath), { recursive: true });
+  fs.copyFileSync(absPath, backupPath);
+  return path.relative(BACKUP_DIR, backupPath).replace(/\\/g, "/");
+}
+
+function assertAllowedKeys(args, allowed) {
+  if (!args || typeof args !== "object" || Array.isArray(args)) {
+    throw new Error("工具参数必须为 JSON 对象");
+  }
+  for (const key of Object.keys(args)) {
+    if (!allowed.includes(key)) {
+      throw new Error(`不支持的参数字段: ${key}`);
+    }
+  }
+}
+
+const IGNORED_SCAN_DIRS = new Set([
+  ".git",
+  "node_modules",
+  ".venv",
+  "__pycache__",
+  ".next",
+  "dist",
+]);
+
+const PANEL_RESOURCE_URI = "ui://local-fs/panel.html";
+
+function getPanelSnapshot(focusApprovalId = "", includeLocalSecretInfo = false) {
+  const now = Date.now();
+  for (const [id, item] of pendingApprovals.entries()) {
+    if (item.status === "pending" && item.expiresAt <= now) {
+      item.status = "expired";
+      pendingApprovals.delete(id);
+    }
+  }
+  const pendingList = Array.from(pendingApprovals.values())
+    .filter((a) => a.status === "pending")
+    .sort((a, b) => b.createdAt - a.createdAt);
+
+  return {
+    permissionMode: currentPermissionMode,
+    modes: Object.values(PERMISSION_MODES),
+    workspaceDir: WORKSPACE_REAL,
+    trustedDirs: Array.from(trustedDirs.values()),
+    pendingApprovals: pendingList,
+    focusApprovalId: focusApprovalId || (pendingList[0]?.id ?? ""),
+    recentLogs: auditLogs.slice(0, 12),
+    ...(includeLocalSecretInfo
+      ? {
+          localAuthInfo: {
+            publicMcpUrl: `${CONFIG.publicOrigin}/mcp`,
+            activePin,
+            pinLocked: pinFailedAttempts >= MAX_PIN_ATTEMPTS,
+          },
+        }
+      : {}),
+  };
+}
+
+function applyUserControlDecision(params) {
+  const action = String(params.action || "");
+
+  if (action === "get_state") {
+    return {
+      ok: true,
+      message: "状态已同步",
+      snapshot: getPanelSnapshot(params.approval_id || ""),
+    };
+  }
+
+  if (action === "popup_panel") {
+    notifyOverlay("show_panel", params.approval_id || "");
+    return {
+      ok: true,
+      message: "已在输入框上方弹出选项卡",
+      snapshot: getPanelSnapshot(params.approval_id || ""),
+    };
+  }
+
+  if (action === "set_mode") {
+    const mode = String(params.mode || "");
+    if (!PERMISSION_MODES[mode]) {
+      throw new Error(`无效的权限模式: ${mode}`);
+    }
+    currentPermissionMode = mode;
+    persistPolicyState();
+    pushAuditLog({
+      type: "mode_changed",
+      mode,
+      label: PERMISSION_MODES[mode].label,
+    });
+    console.log(`[权限切换] 用户已将权限档位切换为: ${PERMISSION_MODES[mode].label} (${mode})`);
+    if (mode === "full_access") {
+      // 切为「完全放行」时自动放行当前挂起中的常规审批项
+      for (const [apId, apItem] of pendingApprovals.entries()) {
+        if (apItem.status === "pending") {
+          apItem.status = "approved";
+          pendingApprovals.delete(apId);
+          resolveApprovalWaiters(apId, "approved");
+        }
+      }
+    }
+    notifyOverlay("sync");
+    return {
+      ok: true,
+      message: `已切换为「${PERMISSION_MODES[mode].label}」`,
+      snapshot: getPanelSnapshot(),
+    };
+  }
+
+  if (action === "approve_once" || action === "approve_dir" || action === "deny") {
+    const approvalId = String(params.approval_id || "");
+    const item = pendingApprovals.get(approvalId);
+    if (!item || item.status !== "pending" || item.expiresAt <= Date.now()) {
+      throw new Error(`审批单不存在或已过期 (${approvalId})`);
+    }
+
+    if (action === "deny") {
+      item.status = "denied";
+      pendingApprovals.delete(approvalId);
+      pushAuditLog({
+        type: "approval_denied",
+        id: approvalId,
+        tool: item.toolName,
+        path: item.targetPath,
+      });
+      console.log(`[审批拒绝] 用户拒绝了 #${approvalId} (${item.targetPath})`);
+      resolveApprovalWaiters(approvalId, "denied");
+      notifyOverlay("sync");
+      return {
+        ok: true,
+        decision: "denied",
+        approval: item,
+        message: `已拒绝访问: ${item.targetPath}`,
+        snapshot: getPanelSnapshot(),
+      };
+    }
+
+    // 二次校验硬禁区
+    assertNotHardBlocked(item.targetPath, item.targetPath, item.targetPath, item.isWrite);
+
+    item.status = "approved";
+    pendingApprovals.delete(approvalId);
+
+    // 发放通行证（写操作严格限 1 次 / 5 分钟内有效；读操作允许 5 分钟内最多 5 次分段读取）
+    const grantId = crypto.randomUUID();
+    setBoundedMap(
+      oneTimeGrants,
+      grantId,
+      {
+        normPath: item.normTarget,
+        allowWrite: item.isWrite,
+        remainingUses: item.isWrite ? 1 : 5,
+        expiresAt: Date.now() + 5 * 60 * 1000,
+      },
+      200
+    );
+
+    if (action === "approve_dir") {
+      const dirToTrust = fs.realpathSync(
+        fs.existsSync(item.parentDir) ? item.parentDir : WORKSPACE_REAL
+      );
+      assertNotHardBlocked(dirToTrust, dirToTrust, dirToTrust, false);
+      const normDir = path.resolve(dirToTrust).toLowerCase();
+      setBoundedMap(
+        trustedDirs,
+        normDir,
+        { path: dirToTrust, addedAt: new Date().toISOString() },
+        50
+      );
+      pushAuditLog({
+        type: "trusted_dir_added",
+        id: approvalId,
+        path: dirToTrust,
+      });
+      console.log(`[目录信任] 用户已批准并信任目录: ${dirToTrust}`);
+    } else {
+      pushAuditLog({
+        type: "approval_granted_once",
+        id: approvalId,
+        tool: item.toolName,
+        path: item.targetPath,
+      });
+      console.log(`[单次放行] 用户已批准 #${approvalId} (${item.toolName} -> ${item.targetPath})`);
+    }
+
+    resolveApprovalWaiters(approvalId, "approved");
+    notifyOverlay("sync");
+    return {
+      ok: true,
+      decision: action,
+      approval: item,
+      message:
+        action === "approve_dir"
+          ? `已信任目录 ${item.parentDir} 并放行本次操作`
+          : `已单次放行: ${item.targetPath}`,
+      snapshot: getPanelSnapshot(),
+    };
+  }
+
+  if (action === "revoke_trusted_dir") {
+    const dir = String(params.dir || "");
+    const norm = path.resolve(dir).toLowerCase();
+    trustedDirs.delete(norm);
+    pushAuditLog({ type: "trusted_dir_revoked", path: dir });
+    return {
+      ok: true,
+      message: `已移除信任目录: ${dir}`,
+      snapshot: getPanelSnapshot(),
+    };
+  }
+
+  throw new Error(`未知的控制动作: ${action}`);
+}
+
+// ============================================================
+// 5. Gemini-Compatible MCP Tool Definitions
+// ============================================================
+// 注意：为 100% 兼容所有 Gemini FunctionDeclaration 解析器，
+// inputSchema 仅使用标准 OpenAPI 3.0 / JSON Schema 核心交集字段，
+// 不包含易引发部分客户端报错的 additionalProperties 与 default，
+// 参数白名单与默认值在服务端严格执行。
+const TOOLS = [
+  {
+    name: "open_permission_panel",
+    title: "文件权限与审批面板",
+    description:
+      "在客户端界面打开交互式「本地文件权限控制面板」，包含【只读模式 / 自主处理 / 完全放行】三个切换选项卡，以及跨工作区或写操作的实时审批按钮。当用户想查看/切换权限档位，或任何文件操作提示需要审批时，请立即调用此工具。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        approval_id: {
+          type: "string",
+          description: "可选，需要高亮展示的待审批单号（如 APR-XXXXXX）。",
+        },
+      },
+    },
+    annotations: {
+      title: "打开权限与审批面板",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    _meta: {
+      ui: {
+        resourceUri: PANEL_RESOURCE_URI,
+        visibility: ["model", "app"],
+      },
+    },
+  },
+  {
+    name: "get_workspace_info",
+    title: "查看工作区信息",
+    description: "获取当前授权的默认本地工作区目录、当前三档权限模式状态与安全限制说明。",
+    inputSchema: {
+      type: "object",
+      properties: {},
+    },
+    annotations: {
+      title: "查看工作区信息",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "list_directory",
+    title: "列出目录内容",
+    description: "列出指定目录的文件和子文件夹。path 默认为 '.'（主工作区根目录），recursive 默认为 false。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: {
+          type: "string",
+          description: "相对主工作区的路径或本机绝对路径（省略时默认为 '.'）。",
+        },
+        recursive: {
+          type: "boolean",
+          description: "是否递归列出子目录（省略时默认为 false，最多返回 300 条）。",
+        },
+      },
+    },
+    annotations: {
+      title: "列出目录内容",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "read_file",
+    title: "读取文本文件",
+    description: "读取文本文件内容，支持按行号范围（从 1 开始）分页读取。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: {
+          type: "string",
+          description: "文件相对路径或绝对路径。",
+        },
+        start_line: {
+          type: "integer",
+          description: "起始行号（从 1 开始，可选）。",
+          minimum: 1,
+        },
+        end_line: {
+          type: "integer",
+          description: "结束行号（包含该行，可选）。",
+          minimum: 1,
+        },
+      },
+      required: ["path"],
+    },
+    annotations: {
+      title: "读取文本文件",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "write_file",
+    title: "新建或写入文件",
+    description: "创建新文件或覆盖/追加已有文本文件（修改已有文件前自动加密备份）。append 默认为 false。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: {
+          type: "string",
+          description: "目标文件路径。",
+        },
+        content: {
+          type: "string",
+          description: "要写入的文本内容。",
+        },
+        append: {
+          type: "boolean",
+          description: "是否追加到文件末尾（省略时默认 false 表示覆盖或新建）。",
+        },
+      },
+      required: ["path", "content"],
+    },
+    annotations: {
+      title: "新建或写入文件",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "edit_file",
+    title: "局部编辑文件",
+    description: "对已有文本文件进行精确片段替换（修改前自动备份）。replace_all 默认为 false。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: {
+          type: "string",
+          description: "要修改的文件路径。",
+        },
+        target: {
+          type: "string",
+          description: "文件中需要被替换的精确原始文本片段。",
+        },
+        replacement: {
+          type: "string",
+          description: "替换后的新文本（留空字符串表示删除该片段）。",
+        },
+        replace_all: {
+          type: "boolean",
+          description: "是否替换所有匹配项（省略时默认 false，仅在唯一匹配时替换）。",
+        },
+      },
+      required: ["path", "target", "replacement"],
+    },
+    annotations: {
+      title: "局部编辑文件",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "delete_file",
+    title: "移入安全回收站",
+    description: "安全删除文件（不会永久销毁，实际移动到受保护的隔离回收站）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: {
+          type: "string",
+          description: "要删除的文件路径。",
+        },
+      },
+      required: ["path"],
+    },
+    annotations: {
+      title: "删除文件（移入回收站）",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "search_files",
+    title: "搜索文件名或内容",
+    description: "在指定目录内按文件名或文本内容搜索。path 默认为 '.'，mode 默认为 'content'。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: {
+          type: "string",
+          description: "搜索关键词（不区分大小写）。",
+        },
+        path: {
+          type: "string",
+          description: "搜索起始目录（省略时默认为 '.'）。",
+        },
+        mode: {
+          type: "string",
+          enum: ["name", "content"],
+          description: "搜索模式：'name' 按文件名，'content' 按文本内容。",
+        },
+      },
+      required: ["query"],
+    },
+    annotations: {
+      title: "搜索文件",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  // 专供内嵌 MCP App (iframe) 调用的受保护操作工具：
+  // 1) visibility: ["app"] 使宿主对大模型完全隐藏该工具；
+  // 2) 服务端强制验证 256-bit UI_CAPABILITY_SECRET（仅存在于 ui:// 资源中，LLM 无法读取），双重防伪造！
+  {
+    name: "ui_apply_decision",
+    title: "UI 权限控制内部接口",
+    description: "Internal app-only control endpoint.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ui_secret: { type: "string" },
+        action: { type: "string" },
+        mode: { type: "string" },
+        approval_id: { type: "string" },
+        dir: { type: "string" },
+      },
+      required: ["ui_secret", "action"],
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      openWorldHint: false,
+    },
+    _meta: {
+      ui: {
+        visibility: ["app"],
+      },
+    },
+  },
+];
+
+function executeMcpTool(name, rawArgs = {}) {
+  const args = rawArgs && typeof rawArgs === "object" ? rawArgs : {};
+
+  if (name !== "ui_apply_decision") {
+    console.log(`[MCP Tool] ${name} ${JSON.stringify(args)}`);
+  }
+
+  switch (name) {
+    case "open_permission_panel": {
+      assertAllowedKeys(args, ["approval_id"]);
+      const focusId = String(args.approval_id || "");
+      notifyOverlay("show_panel", focusId);
+      const snap = getPanelSnapshot(focusId);
+      const pendingTip =
+        snap.pendingApprovals.length > 0
+          ? `已在用户 Gemini 窗口输入框正上方弹出「三档权限选项卡与待审批确认框」（待批单号 #${snap.pendingApprovals[0].id}：${snap.pendingApprovals[0].toolName} -> ${snap.pendingApprovals[0].targetPath}）。`
+          : `已在用户 Gemini 窗口输入框正上方弹出「三档权限控制选项卡」（当前档位：「${PERMISSION_MODES[snap.permissionMode].label}」），用户可直接在输入框上方点击切换【只读模式 / 自主处理 / 完全放行】。`;
+      return {
+        content: [
+          {
+            type: "text",
+            text: pendingTip,
+          },
+        ],
+        structuredContent: snap,
+        isError: false,
+      };
+    }
+
+    case "ui_apply_decision": {
+      assertAllowedKeys(args, ["ui_secret", "action", "mode", "approval_id", "dir"]);
+      if (!safeEqual(String(args.ui_secret || ""), UI_CAPABILITY_SECRET)) {
+        throw new Error("安全拒绝：缺少有效的 UI 交互能力令牌，禁止模型直接调用此内部接口");
+      }
+      const outcome = applyUserControlDecision(args);
+      return {
+        content: [{ type: "text", text: outcome.message }],
+        structuredContent: outcome,
+        isError: false,
+      };
+    }
+
+    case "get_workspace_info": {
+      assertAllowedKeys(args, []);
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(
+              {
+                defaultWorkspaceDir: WORKSPACE_REAL,
+                permissionMode: currentPermissionMode,
+                permissionModeLabel: PERMISSION_MODES[currentPermissionMode].label,
+                trustedDirectories: Array.from(trustedDirs.values()).map((d) => d.path),
+                maxFileBytes: CONFIG.maxFileBytes,
+                autoBackupBeforeEdit: true,
+                trashProtectionOnDelete: true,
+                panelHint: "如需切换三档权限或处理跨区审批，请调用 open_permission_panel",
+              },
+              null,
+              2
+            ),
+          },
+        ],
+        isError: false,
+      };
+    }
+
+    case "list_directory": {
+      assertAllowedKeys(args, ["path", "recursive"]);
+      const target = authorizeFileAccess({
+        userPath: args.path || ".",
+        isWrite: false,
+        toolName: "list_directory",
+        summary: `列出目录${args.recursive ? "（含子目录）" : ""}`,
+      });
+
+      if (!fs.existsSync(target) || !fs.statSync(target).isDirectory()) {
+        throw new Error(`目标目录不存在或不是文件夹: ${args.path || "."}`);
+      }
+
+      const recursive = Boolean(args.recursive);
+      const results = [];
+      const limit = 300;
+
+      function walk(dir) {
+        if (results.length >= limit) return;
+        let entries;
+        try {
+          entries = fs.readdirSync(dir, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        for (const entry of entries) {
+          if (results.length >= limit) break;
+          if (IGNORED_SCAN_DIRS.has(entry.name)) continue;
+          const full = path.join(dir, entry.name);
+          let lstat;
+          try {
+            lstat = fs.lstatSync(full);
+          } catch {
+            continue;
+          }
+          // 严格跳过符号链接与目录联接，杜绝递归遍历越界逃逸
+          if (lstat.isSymbolicLink()) continue;
+
+          try {
+            assertNotHardBlocked(full, full, full, false);
+          } catch {
+            continue;
+          }
+
+          results.push({
+            path: formatDisplayPath(full),
+            type: lstat.isDirectory() ? "dir" : "file",
+            size: lstat.isDirectory() ? undefined : lstat.size,
+            mtime: lstat.mtime.toISOString(),
+          });
+          if (recursive && lstat.isDirectory()) {
+            walk(full);
+          }
+        }
+      }
+
+      walk(target);
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(
+              {
+                directory: formatDisplayPath(target),
+                count: results.length,
+                truncated: results.length >= limit,
+                entries: results,
+              },
+              null,
+              2
+            ),
+          },
+        ],
+        isError: false,
+      };
+    }
+
+    case "read_file": {
+      assertAllowedKeys(args, ["path", "start_line", "end_line"]);
+      const target = authorizeFileAccess({
+        userPath: args.path,
+        isWrite: false,
+        toolName: "read_file",
+        summary: "读取文本文件内容",
+      });
+
+      if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
+        throw new Error(`文件不存在或不是普通文件: ${args.path}`);
+      }
+      const stat = fs.statSync(target);
+      if (stat.size > CONFIG.maxFileBytes) {
+        throw new Error(`文件体积 (${stat.size} bytes) 超过安全读取上限 (${CONFIG.maxFileBytes} bytes)`);
+      }
+
+      const buf = fs.readFileSync(target);
+      if (buf.includes(0)) {
+        throw new Error("检测到二进制文件，read_file 仅支持读取 UTF-8 文本文件");
+      }
+
+      const raw = buf.toString("utf8");
+      const lines = raw.split(/\r?\n/);
+      const totalLines = lines.length;
+      const reqStart = args.start_line !== undefined ? Math.trunc(Number(args.start_line)) : 1;
+      const reqEnd = args.end_line !== undefined ? Math.trunc(Number(args.end_line)) : totalLines;
+
+      if (!Number.isFinite(reqStart) || !Number.isFinite(reqEnd) || reqStart < 1 || reqEnd < 1) {
+        throw new Error("start_line 与 end_line 必须为大于等于 1 的正整数");
+      }
+      if (reqStart > totalLines) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `File: ${formatDisplayPath(target)} (共 ${totalLines} 行，请求的起始行 ${reqStart} 超出文件末尾)`,
+            },
+          ],
+          isError: false,
+        };
+      }
+
+      const start = Math.max(1, reqStart);
+      const end = Math.min(totalLines, Math.max(start, reqEnd));
+      const slice = lines
+        .slice(start - 1, end)
+        .map((line, i) => `${start + i}: ${line}`)
+        .join("\n");
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: `File: ${formatDisplayPath(target)} (lines ${start}-${end} of ${totalLines})\n\n${slice}`,
+          },
+        ],
+        isError: false,
+      };
+    }
+
+    case "write_file": {
+      assertAllowedKeys(args, ["path", "content", "append"]);
+      const content = String(args.content ?? "");
+      const contentBytes = Buffer.byteLength(content, "utf8");
+      const isAppend = Boolean(args.append);
+
+      const target = authorizeFileAccess({
+        userPath: args.path,
+        isWrite: true,
+        toolName: "write_file",
+        summary: `${isAppend ? "追加写入" : "覆盖/新建写入"} (${contentBytes} bytes)`,
+      });
+
+      if (fs.existsSync(target) && fs.statSync(target).isDirectory()) {
+        throw new Error(`目标路径是一个已存在的文件夹，无法作为文件写入: ${args.path}`);
+      }
+
+      const existingSize = fs.existsSync(target) ? fs.statSync(target).size : 0;
+      const finalSize = isAppend ? existingSize + contentBytes : contentBytes;
+      if (finalSize > CONFIG.maxFileBytes) {
+        throw new Error(
+          `写入后文件总大小 (${finalSize} bytes) 超过安全上限 (${CONFIG.maxFileBytes} bytes)`
+        );
+      }
+
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      const backup = backupFileIfExists(target);
+      if (isAppend) {
+        fs.appendFileSync(target, content, "utf8");
+      } else {
+        fs.writeFileSync(target, content, "utf8");
+      }
+      pushAuditLog({
+        type: "file_written",
+        mode: isAppend ? "append" : "write",
+        path: formatDisplayPath(target),
+        bytes: contentBytes,
+      });
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(
+              {
+                ok: true,
+                path: formatDisplayPath(target),
+                mode: isAppend ? "append" : "write",
+                bytes: contentBytes,
+                backupId: backup,
+              },
+              null,
+              2
+            ),
+          },
+        ],
+        isError: false,
+      };
+    }
+
+    case "edit_file": {
+      assertAllowedKeys(args, ["path", "target", "replacement", "replace_all"]);
+      const searchStr = String(args.target ?? "");
+      const replaceStr = String(args.replacement ?? "");
+      if (searchStr === "") {
+        throw new Error("target 不能为空字符串");
+      }
+
+      const target = authorizeFileAccess({
+        userPath: args.path,
+        isWrite: true,
+        toolName: "edit_file",
+        summary: `局部替换文本 (${searchStr.slice(0, 40)}${searchStr.length > 40 ? "..." : ""})`,
+      });
+
+      if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
+        throw new Error(`文件不存在或不是普通文件: ${args.path}`);
+      }
+      const stat = fs.statSync(target);
+      if (stat.size > CONFIG.maxFileBytes) {
+        throw new Error(`原文件过大 (${stat.size} bytes)，超过编辑上限 (${CONFIG.maxFileBytes} bytes)`);
+      }
+
+      const buf = fs.readFileSync(target);
+      if (buf.includes(0)) {
+        throw new Error("检测到二进制文件，禁止使用文本替换工具修改");
+      }
+      const original = buf.toString("utf8");
+
+      const parts = original.split(searchStr);
+      const occurrences = parts.length - 1;
+      if (occurrences === 0) {
+        throw new Error("未在文件中找到匹配的 target 文本，请先使用 read_file 核对最新内容");
+      }
+      if (occurrences > 1 && !args.replace_all) {
+        throw new Error(
+          `找到 ${occurrences} 处匹配。请提供更长的上下文使 target 唯一，或设置 replace_all: true`
+        );
+      }
+
+      // 使用函数回调 () => replaceStr 避免 JS replace 将 $& / $$ / $' 等特殊符号误解析损坏文件
+      const updated = args.replace_all
+        ? parts.join(replaceStr)
+        : original.replace(searchStr, () => replaceStr);
+
+      const updatedBytes = Buffer.byteLength(updated, "utf8");
+      if (updatedBytes > CONFIG.maxFileBytes) {
+        throw new Error(
+          `替换后文件大小 (${updatedBytes} bytes) 超过安全上限 (${CONFIG.maxFileBytes} bytes)`
+        );
+      }
+
+      const backup = backupFileIfExists(target);
+      fs.writeFileSync(target, updated, "utf8");
+      pushAuditLog({
+        type: "file_edited",
+        path: formatDisplayPath(target),
+        replacements: args.replace_all ? occurrences : 1,
+      });
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(
+              {
+                ok: true,
+                path: formatDisplayPath(target),
+                replacements: args.replace_all ? occurrences : 1,
+                backupId: backup,
+              },
+              null,
+              2
+            ),
+          },
+        ],
+        isError: false,
+      };
+    }
+
+    case "delete_file": {
+      assertAllowedKeys(args, ["path"]);
+      const target = authorizeFileAccess({
+        userPath: args.path,
+        isWrite: true,
+        toolName: "delete_file",
+        summary: "安全移入隔离回收站",
+      });
+
+      if (!fs.existsSync(target)) {
+        throw new Error(`文件不存在: ${args.path}`);
+      }
+      const lstat = fs.lstatSync(target);
+      if (!lstat.isFile()) {
+        throw new Error("delete_file 仅支持删除普通文件，不支持直接删除目录或符号链接");
+      }
+
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+      const relSeg = safeBackupPathSegment(target);
+      const trashPath = path.join(TRASH_DIR, `${relSeg}.${stamp}`);
+      fs.mkdirSync(path.dirname(trashPath), { recursive: true });
+      try {
+        fs.renameSync(target, trashPath);
+      } catch {
+        // 跨分区移动（如从 C: 盘移入 J: 盘回收站）时使用复制+删除兜底
+        fs.copyFileSync(target, trashPath);
+        fs.unlinkSync(target);
+      }
+
+      pushAuditLog({
+        type: "file_deleted_to_trash",
+        path: formatDisplayPath(target),
+      });
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(
+              {
+                ok: true,
+                deleted: formatDisplayPath(target),
+                trashId: path.relative(TRASH_DIR, trashPath).replace(/\\/g, "/"),
+              },
+              null,
+              2
+            ),
+          },
+        ],
+        isError: false,
+      };
+    }
+
+    case "search_files": {
+      assertAllowedKeys(args, ["query", "path", "mode"]);
+      const queryRaw = String(args.query || "");
+      const query = queryRaw.toLowerCase();
+      if (!query) throw new Error("query 不能为空");
+      const mode = args.mode || "content";
+      if (mode !== "name" && mode !== "content") {
+        throw new Error("mode 仅支持 'name' 或 'content'");
+      }
+
+      const startDir = authorizeFileAccess({
+        userPath: args.path || ".",
+        isWrite: false,
+        toolName: "search_files",
+        summary: `搜索关键词 "${queryRaw.slice(0, 30)}" (${mode})`,
+      });
+
+      if (!fs.existsSync(startDir) || !fs.statSync(startDir).isDirectory()) {
+        throw new Error(`搜索起始目录不存在或不是文件夹: ${args.path || "."}`);
+      }
+
+      const matches = [];
+      const limit = 100;
+
+      function walk(dir) {
+        if (matches.length >= limit) return;
+        let entries;
+        try {
+          entries = fs.readdirSync(dir, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        for (const entry of entries) {
+          if (matches.length >= limit) break;
+          if (IGNORED_SCAN_DIRS.has(entry.name)) continue;
+          const full = path.join(dir, entry.name);
+          let lstat;
+          try {
+            lstat = fs.lstatSync(full);
+          } catch {
+            continue;
+          }
+          // 绝不跟随符号链接或 Junction，防止搜索时跨区泄露敏感文件
+          if (lstat.isSymbolicLink()) continue;
+
+          try {
+            assertNotHardBlocked(full, full, full, false);
+          } catch {
+            continue;
+          }
+
+          if (lstat.isDirectory()) {
+            walk(full);
+            continue;
+          }
+          if (!lstat.isFile()) continue;
+
+          const disp = formatDisplayPath(full);
+          if (mode === "name") {
+            if (entry.name.toLowerCase().includes(query) || disp.toLowerCase().includes(query)) {
+              matches.push({ path: disp });
+            }
+          } else {
+            if (lstat.size > 512 * 1024) continue;
+            try {
+              const buf = fs.readFileSync(full);
+              if (buf.includes(0)) continue;
+              const lines = buf.toString("utf8").split(/\r?\n/);
+              for (let i = 0; i < lines.length; i++) {
+                if (lines[i].toLowerCase().includes(query)) {
+                  matches.push({
+                    path: disp,
+                    line: i + 1,
+                    preview: lines[i].trim().slice(0, 160),
+                  });
+                  if (matches.length >= limit) break;
+                }
+              }
+            } catch {
+              // ignore unreadable files
+            }
+          }
+        }
+      }
+
+      walk(startDir);
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(
+              {
+                query: queryRaw,
+                mode,
+                count: matches.length,
+                truncated: matches.length >= limit,
+                matches,
+              },
+              null,
+              2
+            ),
+          },
+        ],
+        isError: false,
+      };
+    }
+
+    default:
+      throw new Error(`未知工具: ${name}`);
+  }
+}
+
+// ============================================================
+// 6. Interactive MCP App & Local Console HTML Builder
+// ============================================================
+function buildUnifiedControlHtml({ isLocalAdmin = false }) {
+  const bootstrapJson = JSON.stringify({
+    isLocalAdmin,
+    uiSecret: isLocalAdmin ? "" : UI_CAPABILITY_SECRET,
+    localCsrf: isLocalAdmin ? LOCAL_ADMIN_CSRF : "",
+    initialSnapshot: isLocalAdmin ? getPanelSnapshot("", true) : null,
+  }).replace(/</g, "\\u003c");
+
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LocalFS 权限与审批控制中心</title>
+  <style>
+    :root {
+      --bg: var(--color-background-primary, #0f141c);
+      --card: var(--color-background-secondary, #171e29);
+      --card-alt: var(--color-background-tertiary, #1f2937);
+      --text: var(--color-text-primary, #f1f5f9);
+      --muted: var(--color-text-secondary, #94a3b8);
+      --border: var(--color-border-primary, #2e3a4d);
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --success: #10b981;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: ${isLocalAdmin ? "24px" : "12px"};
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans, system-ui, -apple-system, "Segoe UI", sans-serif);
+      font-size: 13px;
+      line-height: 1.5;
+    }
+    .wrap { max-width: 720px; margin: 0 auto; }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .title { font-size: 15px; font-weight: 700; display: flex; align-items: center; gap: 6px; }
+    .badge {
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(59, 130, 246, 0.16);
+      color: #60a5fa;
+      border: 1px solid rgba(59, 130, 246, 0.35);
+    }
+    .tabs {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      background: var(--card);
+      padding: 6px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+    }
+    .tab {
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      padding: 9px 10px;
+      border-radius: 8px;
+      cursor: pointer;
+      text-align: left;
+      transition: all 0.15s ease;
+    }
+    .tab:hover { background: var(--card-alt); color: var(--text); }
+    .tab.active {
+      background: rgba(59, 130, 246, 0.16);
+      border-color: var(--accent);
+      color: var(--text);
+    }
+    .tab.active[data-mode="full_access"] {
+      background: rgba(245, 158, 11, 0.15);
+      border-color: var(--warn);
+    }
+    .tab-name { font-weight: 700; font-size: 13px; display: block; margin-bottom: 2px; }
+    .tab-sub { font-size: 11px; opacity: 0.82; display: block; }
+    .mode-desc {
+      margin-top: 8px;
+      padding: 8px 12px;
+      border-radius: 8px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .section {
+      margin-top: 12px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 14px;
+    }
+    .section.alert {
+      border-color: var(--warn);
+      background: rgba(245, 158, 11, 0.07);
+    }
+    .sec-title { font-weight: 700; font-size: 13px; margin-bottom: 8px; display: flex; justify-content: space-between; }
+    .approval-card {
+      background: var(--card-alt);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      margin-bottom: 8px;
+    }
+    .approval-card:last-child { margin-bottom: 0; }
+    .mono {
+      font-family: Consolas, ui-monospace, monospace;
+      font-size: 12px;
+      word-break: break-all;
+      background: rgba(0, 0, 0, 0.25);
+      padding: 6px 8px;
+      border-radius: 6px;
+      margin: 6px 0;
+      color: #93c5fd;
+    }
+    .btn-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+    .btn {
+      border: 0;
+      border-radius: 7px;
+      padding: 7px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      color: #fff;
+    }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-ok { background: var(--success); }
+    .btn-dir { background: var(--accent); }
+    .btn-deny { background: var(--danger); }
+    .btn-ghost {
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      padding: 4px 8px;
+      font-size: 11px;
+    }
+    .toast {
+      margin-top: 8px;
+      padding: 7px 10px;
+      border-radius: 8px;
+      font-size: 12px;
+      display: none;
+    }
+    .toast.show { display: block; }
+    .toast.ok { background: rgba(16, 185, 129, 0.16); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.35); }
+    .toast.err { background: rgba(239, 68, 68, 0.16); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.35); }
+    .kv { font-size: 12px; color: var(--muted); }
+    .chip-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--card-alt);
+      border: 1px solid var(--border);
+      padding: 3px 8px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-family: Consolas, monospace;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap" id="root">
+    <div class="header">
+      <div class="title">🛡️ 本地文件 MCP 权限控制面板</div>
+      <span class="badge" id="surfaceBadge">${isLocalAdmin ? "本机安全管理台 (127.0.0.1)" : "Gemini 客户端内嵌面板"}</span>
+    </div>
+
+    <div class="tabs" id="modeTabs">
+      <button class="tab" data-mode="read_only" type="button">
+        <span class="tab-name">🔒 只读模式</span>
+        <span class="tab-sub">写操作与跨区均需审批</span>
+      </button>
+      <button class="tab" data-mode="auto_workspace" type="button">
+        <span class="tab-name">⚖️ 自主处理</span>
+        <span class="tab-sub">区内自动 / 区外审批</span>
+      </button>
+      <button class="tab" data-mode="full_access" type="button">
+        <span class="tab-name">⚡ 完全放行</span>
+        <span class="tab-sub">常规路径免批自动执行</span>
+      </button>
+    </div>
+
+    <div class="mode-desc" id="modeDesc">正在同步权限状态...</div>
+    <div class="toast" id="toast"></div>
+
+    <div id="pendingBox"></div>
+
+    <div class="section">
+      <div class="sec-title">
+        <span>📂 授权工作区与信任目录</span>
+        <button class="btn btn-ghost" id="refreshBtn" type="button">刷新状态</button>
+      </div>
+      <div class="kv">默认主工作区：<code id="wsPath">-</code></div>
+      <div class="chip-list" id="trustedBox"></div>
+    </div>
+
+    <div id="localPinSection"></div>
+  </div>
+
+  <script>
+    const BOOT = ${bootstrapJson};
+    let state = BOOT.initialSnapshot || null;
+    let hostCapabilities = {};
+    let rpcSeq = 1;
+    const pendingRpc = new Map();
+
+    function showToast(msg, isErr = false) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.className = "toast show " + (isErr ? "err" : "ok");
+      reportSize();
+    }
+
+    function reportSize() {
+      if (BOOT.isLocalAdmin || window.parent === window) return;
+      const rect = document.documentElement.getBoundingClientRect();
+      window.parent.postMessage({
+        jsonrpc: "2.0",
+        method: "ui/notifications/size-changed",
+        params: { width: Math.ceil(rect.width || 640), height: Math.min(760, Math.ceil(document.body.scrollHeight + 16)) }
+      }, "*");
+    }
+
+    function applyHostStyles(ctx) {
+      if (!ctx) return;
+      if (ctx.styles && ctx.styles.variables) {
+        for (const [k, v] of Object.entries(ctx.styles.variables)) {
+          if (typeof v === "string") document.documentElement.style.setProperty(k, v);
+        }
+      }
+    }
+
+    function rpcCallHost(method, params) {
+      return new Promise((resolve, reject) => {
+        const id = rpcSeq++;
+        const timer = setTimeout(() => {
+          pendingRpc.delete(id);
+          reject(new Error("Host RPC timeout: " + method));
+        }, 12000);
+        pendingRpc.set(id, { resolve, reject, timer });
+        window.parent.postMessage({ jsonrpc: "2.0", id, method, params }, "*");
+      });
+    }
+
+    async function sendAction(payload) {
+      if (BOOT.isLocalAdmin) {
+        const resp = await fetch("/api/decision", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Admin-Csrf": BOOT.localCsrf },
+          body: JSON.stringify(payload),
+        });
+        const data = await resp.json();
+        if (!resp.ok || !data.ok) throw new Error(data.error || "操作失败");
+        return data;
+      } else {
+        const res = await rpcCallHost("tools/call", {
+          name: "ui_apply_decision",
+          arguments: { ui_secret: BOOT.uiSecret, ...payload },
+        });
+        if (res && res.isError) {
+          const errTxt = (res.content && res.content[0] && res.content[0].text) || "执行被拒绝";
+          throw new Error(errTxt);
+        }
+        return (res && res.structuredContent) || res;
+      }
+    }
+
+    async function notifyModelFollowup(text) {
+      if (BOOT.isLocalAdmin || window.parent === window) return;
+      if (hostCapabilities && hostCapabilities.message === false) return;
+      try {
+        await rpcCallHost("ui/message", {
+          role: "user",
+          content: [{ type: "text", text }],
+        });
+      } catch {
+        // 如果当前宿主界面不支持自动插入后续消息，用户手动回一句继续即可
+      }
+    }
+
+    function escapeHtml(s) {
+      return String(s || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function render() {
+      if (!state) return;
+      document.querySelectorAll("#modeTabs .tab").forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.mode === state.permissionMode);
+      });
+      const curMode = (state.modes || []).find((m) => m.id === state.permissionMode);
+      document.getElementById("modeDesc").textContent = curMode
+        ? "当前生效：" + curMode.label + " —— " + curMode.desc
+        : "";
+      document.getElementById("wsPath").textContent = state.workspaceDir || "-";
+
+      const pendingBox = document.getElementById("pendingBox");
+      const list = state.pendingApprovals || [];
+      if (list.length === 0) {
+        pendingBox.innerHTML = "";
+      } else {
+        pendingBox.innerHTML =
+          '<div class="section alert">' +
+          '<div class="sec-title"><span>⚠️ 待你审批的访问请求 (' + list.length + ')</span></div>' +
+          list.map((item) =>
+            '<div class="approval-card">' +
+              '<div><strong>[' + escapeHtml(item.id) + ']</strong> 工具 <code>' + escapeHtml(item.toolName) + '</code> ' +
+              (item.isWrite ? '（⚠️ 写入/修改）' : '（只读查看）') + '</div>' +
+              '<div class="kv">' + escapeHtml(item.reason) + (item.summary ? ' · ' + escapeHtml(item.summary) : '') + '</div>' +
+              '<div class="mono">' + escapeHtml(item.targetPath) + '</div>' +
+              '<div class="btn-row">' +
+                '<button class="btn btn-ok" data-act="approve_once" data-id="' + escapeHtml(item.id) + '">✅ 允许本次并继续</button>' +
+                '<button class="btn btn-dir" data-act="approve_dir" data-id="' + escapeHtml(item.id) + '">📁 信任所在目录并继续</button>' +
+                '<button class="btn btn-deny" data-act="deny" data-id="' + escapeHtml(item.id) + '">❌ 拒绝</button>' +
+              '</div>' +
+            '</div>'
+          ).join("") +
+          '</div>';
+      }
+
+      const trustedBox = document.getElementById("trustedBox");
+      const dirs = state.trustedDirs || [];
+      if (dirs.length === 0) {
+        trustedBox.innerHTML = '<span class="kv">暂无额外信任目录（仅默认工作区免批）</span>';
+      } else {
+        trustedBox.innerHTML = dirs.map((d) =>
+          '<span class="chip">' + escapeHtml(d.path) +
+          ' <button class="btn btn-ghost" data-revoke="' + escapeHtml(d.path) + '" type="button">移除</button></span>'
+        ).join("");
+      }
+
+      const localPinBox = document.getElementById("localPinSection");
+      if (BOOT.isLocalAdmin && state.localAuthInfo) {
+        const info = state.localAuthInfo;
+        localPinBox.innerHTML =
+          '<div class="section">' +
+            '<div class="sec-title"><span>🔑 后台常驻连接信息 (仅本机可见)</span>' +
+              '<button class="btn btn-ghost" id="resetPinBtn" type="button">刷新一次性 PIN</button>' +
+            '</div>' +
+            '<div class="kv">Gemini 固定入口：<code>' + escapeHtml(info.publicMcpUrl) + '</code></div>' +
+            '<div class="kv" style="margin-top:4px;">备用一次性授权 PIN：<strong>' +
+              (info.pinLocked ? '已锁定（请点击右上角刷新）' : escapeHtml(info.activePin)) +
+            '</strong></div>' +
+          '</div>';
+      } else {
+        localPinBox.innerHTML = "";
+      }
+      reportSize();
+    }
+
+    document.getElementById("modeTabs").addEventListener("click", async (e) => {
+      const btn = e.target.closest(".tab");
+      if (!btn) return;
+      const mode = btn.dataset.mode;
+      try {
+        const out = await sendAction({ action: "set_mode", mode });
+        state = out.snapshot;
+        render();
+        showToast(out.message);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    document.getElementById("pendingBox").addEventListener("click", async (e) => {
+      const btn = e.target.closest("button[data-act]");
+      if (!btn) return;
+      btn.disabled = true;
+      const act = btn.dataset.act;
+      const id = btn.dataset.id;
+      try {
+        const out = await sendAction({ action: act, approval_id: id });
+        state = out.snapshot;
+        render();
+        showToast(out.message);
+        if (act === "approve_once" || act === "approve_dir") {
+          await notifyModelFollowup(
+            "我已在面板中批准了请求 #" + id + "（" + out.approval.toolName + " -> " + out.approval.targetPath + "），请立即继续执行刚才的操作。"
+          );
+        }
+      } catch (err) {
+        btn.disabled = false;
+        showToast(err.message, true);
+      }
+    });
+
+    document.getElementById("trustedBox").addEventListener("click", async (e) => {
+      const btn = e.target.closest("button[data-revoke]");
+      if (!btn) return;
+      try {
+        const out = await sendAction({ action: "revoke_trusted_dir", dir: btn.dataset.revoke });
+        state = out.snapshot;
+        render();
+        showToast(out.message);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    document.getElementById("localPinSection").addEventListener("click", async (e) => {
+      const btn = e.target.closest("#resetPinBtn");
+      if (!btn) return;
+      try {
+        const out = await sendAction({ action: "reset_pin" });
+        state = out.snapshot;
+        render();
+        showToast(out.message);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    document.getElementById("refreshBtn").addEventListener("click", async () => {
+      try {
+        const out = await sendAction({ action: "get_state" });
+        state = out.snapshot;
+        render();
+        showToast("已同步最新状态");
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    if (BOOT.isLocalAdmin) {
+      render();
+      setInterval(async () => {
+        try {
+          const out = await sendAction({ action: "get_state" });
+          state = out.snapshot;
+          render();
+        } catch {}
+      }, 2500);
+    } else {
+      window.addEventListener("message", (ev) => {
+        if (ev.source !== window.parent) return;
+        const msg = ev.data;
+        if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") return;
+
+        if (msg.id !== undefined && !msg.method) {
+          const waiter = pendingRpc.get(msg.id);
+          if (waiter) {
+            clearTimeout(waiter.timer);
+            pendingRpc.delete(msg.id);
+            if (msg.error) waiter.reject(new Error(msg.error.message || "RPC Error"));
+            else waiter.resolve(msg.result);
+          }
+          return;
+        }
+
+        if (msg.method === "ping" && msg.id !== undefined) {
+          window.parent.postMessage({ jsonrpc: "2.0", id: msg.id, result: {} }, "*");
+          return;
+        }
+
+        if (msg.method === "ui/resource-teardown" && msg.id !== undefined) {
+          window.parent.postMessage({ jsonrpc: "2.0", id: msg.id, result: {} }, "*");
+          return;
+        }
+
+        if (msg.method === "ui/notifications/host-context-changed") {
+          applyHostStyles(msg.params);
+          return;
+        }
+
+        if (msg.method === "ui/notifications/tool-result") {
+          const payload = msg.params && msg.params.structuredContent
+            ? msg.params.structuredContent
+            : (msg.params && msg.params.result && msg.params.result.structuredContent);
+          if (payload) {
+            state = payload.snapshot || payload;
+            render();
+          }
+        }
+      });
+
+      (async () => {
+        try {
+          const initRes = await rpcCallHost("ui/initialize", {
+            protocolVersion: "2026-01-26",
+            appInfo: { name: "LocalFS Permission Panel", version: "0.1.0" },
+            appCapabilities: {},
+          });
+          hostCapabilities = (initRes && initRes.hostCapabilities) || {};
+          applyHostStyles(initRes && initRes.hostContext);
+          window.parent.postMessage({ jsonrpc: "2.0", method: "ui/notifications/initialized", params: {} }, "*");
+          if (!state) {
+            const out = await sendAction({ action: "get_state" });
+            state = out.snapshot;
+            render();
+          }
+          if (typeof ResizeObserver !== "undefined") {
+            new ResizeObserver(() => reportSize()).observe(document.body);
+          }
+        } catch (err) {
+          document.getElementById("modeDesc").textContent = "面板握手提示: " + err.message;
+        }
+      })();
+    }
+  </script>
+</body>
+</html>`;
+}
+
+// ============================================================
+// 7. Strict OAuth 2.1 + PKCE (S256 Mandatory) + RFC 8707 + Encrypted Persistence
+// ============================================================
+const oauthClients = new Map();
+const authCodes = new Map();
+const accessTokens = new Map();
+const refreshTokens = new Map();
+const authorizeCsrfTokens = new Map();
+const mcpSessions = new Map();
+const revokedSessions = new Map();
+
+let activePin = CONFIG.initialPin;
+let pinFailedAttempts = 0;
+const MAX_PIN_ATTEMPTS = 5;
+
+function persistOAuthState() {
+  const now = Date.now();
+  const clientsArr = Array.from(oauthClients.values());
+  const accessArr = Array.from(accessTokens.entries())
+    .filter(([, v]) => v.expiresAt > now)
+    .map(([k, v]) => [k, v]);
+  const refreshArr = Array.from(refreshTokens.entries())
+    .filter(([, v]) => v.expiresAt > now)
+    .map(([k, v]) => [k, v]);
+  saveEncryptedJson(OAUTH_STATE_PATH, {
+    clients: clientsArr,
+    accessTokens: accessArr,
+    refreshTokens: refreshArr,
+  });
+}
+
+function restoreOAuthState() {
+  const saved = loadEncryptedJson(OAUTH_STATE_PATH);
+  if (!saved) return;
+  const now = Date.now();
+  if (Array.isArray(saved.clients)) {
+    for (const c of saved.clients) {
+      if (c && c.client_id) setBoundedMap(oauthClients, c.client_id, c, 100);
+    }
+  }
+  if (Array.isArray(saved.accessTokens)) {
+    for (const [token, rec] of saved.accessTokens) {
+      if (token && rec && rec.expiresAt > now) {
+        setBoundedMap(accessTokens, token, rec, 200);
+      }
+    }
+  }
+  if (Array.isArray(saved.refreshTokens)) {
+    for (const [token, rec] of saved.refreshTokens) {
+      if (token && rec && rec.expiresAt > now) {
+        setBoundedMap(refreshTokens, token, rec, 200);
+      }
+    }
+  }
+}
+
+restoreOAuthState();
+
+function isLoopbackHost(hostname) {
+  return hostname === "127.0.0.1" || hostname === "localhost" || hostname === "[::1]";
+}
+
+function isAllowedRedirectUri(uriStr) {
+  if (typeof uriStr !== "string" || uriStr.length > 1024) return false;
+  let parsed;
+  try {
+    parsed = new URL(uriStr);
+  } catch {
+    return false;
+  }
+  if (parsed.username || parsed.password || parsed.hash) return false;
+  if (isLoopbackHost(parsed.hostname)) {
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  }
+  if (parsed.protocol !== "https:") return false;
+  return CONFIG.allowedRedirectHosts.has(parsed.hostname.toLowerCase());
+}
+
+function isValidResourceIndicator(resourceParam, expectedOrigin) {
+  if (!resourceParam) return true;
+  let parsed;
+  try {
+    parsed = new URL(String(resourceParam));
+  } catch {
+    return false;
+  }
+  if (parsed.hash) return false;
+  const normalized = `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
+  return normalized === expectedOrigin || normalized === `${expectedOrigin}/mcp`;
+}
+
+function isValidPkceChallenge(challenge) {
+  return typeof challenge === "string" && /^[A-Za-z0-9\-._~=]{16,256}$/.test(challenge);
+}
+
+function verifyPkceS256(verifier, expectedChallenge) {
+  if (typeof verifier !== "string" || verifier.length < 16 || verifier.length > 256) {
+    return false;
+  }
+  if (!isValidPkceChallenge(expectedChallenge)) {
+    return false;
+  }
+  const cleanExpected = expectedChallenge.replace(/=+$/, "");
+  const digest = crypto.createHash("sha256").update(verifier, "utf8").digest("base64url");
+  return safeEqual(digest, cleanExpected);
+}
+
+// ============================================================
+// 8. HTTP Security, Origin Validation & JSON-RPC 2.0 Handler
+// ============================================================
+const SUPPORTED_MCP_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+function isTrustedOriginUrl(originStr) {
+  let parsed;
+  try {
+    parsed = new URL(originStr);
+  } catch {
+    return null;
+  }
+  const host = parsed.hostname.toLowerCase();
+  const originLower = parsed.origin.toLowerCase();
+  if (
+    originLower === CONFIG.publicOrigin.toLowerCase() ||
+    originLower === `http://127.0.0.1:${CONFIG.port}` ||
+    originLower === `http://localhost:${CONFIG.port}` ||
+    (parsed.protocol === "https:" &&
+      (host === "gemini.google.com" ||
+        host.endsWith(".google.com") ||
+        host.endsWith(".googleusercontent.com")))
+  ) {
+    return parsed.origin;
+  }
+  return null;
+}
+
+function checkRequestOrigin(req, pathname, method) {
+  const reqOrigin = req.headers.origin;
+  // 服务端到服务端请求（如 Google 后端调用 /mcp 或 /oauth/token）不带 Origin 头，直接放行
+  if (!reqOrigin) return { allowed: true, corsOrigin: null };
+
+  // 顶层页面导航与公开只读元数据端点：允许浏览器从重定向链路（包括 Origin: null）打开授权页
+  if (
+    method === "GET" &&
+    (pathname === "/oauth/authorize" ||
+      pathname === "/health" ||
+      pathname.startsWith("/.well-known/"))
+  ) {
+    const trusted = reqOrigin === "null" ? null : isTrustedOriginUrl(reqOrigin);
+    return { allowed: true, corsOrigin: trusted };
+  }
+
+  // OAuth 授权表单 POST 提交：已受一次性 192-bit csrf_token 强保护；
+  // 浏览器从跨域重定向打开页面再提交表单时可能发送 Origin: "null"，应予允许但拒绝明确外部恶意域
+  if (method === "POST" && pathname === "/oauth/authorize") {
+    if (reqOrigin === "null") {
+      return { allowed: true, corsOrigin: null };
+    }
+    const trusted = isTrustedOriginUrl(reqOrigin);
+    return { allowed: Boolean(trusted), corsOrigin: trusted };
+  }
+
+  // 核心 API 端点 (/mcp, /oauth/register, /oauth/token)：严格拒绝未知跨域网页与 null origin（防 DNS Rebinding）
+  if (reqOrigin === "null") {
+    return { allowed: false, corsOrigin: null };
+  }
+  const trusted = isTrustedOriginUrl(reqOrigin);
+  return { allowed: Boolean(trusted), corsOrigin: trusted };
+}
+
+function buildSecurityHeaders(req, extraHeaders = {}, corsOrigin = null) {
+  const headers = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store",
+    ...extraHeaders,
+  };
+  if (typeof corsOrigin === "string" && corsOrigin) {
+    headers["Access-Control-Allow-Origin"] = corsOrigin;
+    headers["Vary"] = "Origin";
+    headers["Access-Control-Allow-Headers"] =
+      "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version";
+    headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS";
+    headers["Access-Control-Expose-Headers"] = "Mcp-Session-Id, WWW-Authenticate";
+  }
+  return headers;
+}
+
+function sendJson(req, res, status, data, extraHeaders = {}, corsOrigin = null) {
+  const body = JSON.stringify(data);
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    ...buildSecurityHeaders(req, extraHeaders, corsOrigin),
+  });
+  res.end(body);
+}
+
+function readBody(req, maxBytes = 4 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on("data", (chunk) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        reject(new Error("Request body exceeds limit"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("error", reject);
+  });
+}
+
+function extractBearerToken(req) {
+  const auth = req.headers.authorization || "";
+  if (auth.startsWith("Bearer ")) {
+    return auth.slice(7).trim();
+  }
+  return null;
+}
+
+function renderAuthorizePage(params, csrfToken, errorMsg = "", isLocked = false) {
+  const esc = (s) =>
+    String(s || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>授权本地文件 MCP 服务</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #0f1117; color: #e6edf3; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 16px; }
+    .card { background: #161b22; border: 1px solid #30363d; border-radius: 14px; padding: 28px; width: 100%; max-width: 440px; box-shadow: 0 12px 32px rgba(0,0,0,0.45); }
+    h1 { font-size: 19px; margin: 0 0 10px; }
+    p { font-size: 13px; color: #9ca3af; line-height: 1.6; }
+    .box { background: #0d1117; border: 1px solid #30363d; border-radius: 8px; padding: 10px 12px; font-family: Consolas, monospace; font-size: 12px; color: #7ee787; word-break: break-all; margin: 12px 0; }
+    label { display: block; font-size: 13px; margin-bottom: 6px; color: #c9d1d9; }
+    input[type=password] { width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 8px; border: 1px solid #30363d; background: #0d1117; color: #fff; font-size: 18px; letter-spacing: 4px; text-align: center; }
+    button { margin-top: 16px; width: 100%; padding: 11px; border: 0; border-radius: 8px; background: #2563eb; color: #fff; font-size: 14px; font-weight: 600; cursor: pointer; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .err { color: #f87171; font-size: 13px; margin-top: 10px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>🔐 Gemini 连接授权确认 (OAuth 2.1 + PKCE)</h1>
+    <p>客户端 <strong>${esc(params.client_name || params.client_id)}</strong> 请求连接本地文件 MCP 服务。</p>
+    <div class="box">回调安全域名：${esc(new URL(params.redirect_uri).origin)}<br/>当前权限模式：${esc(PERMISSION_MODES[currentPermissionMode].label)}</div>
+    <form method="POST" action="/oauth/authorize">
+      <input type="hidden" name="csrf_token" value="${esc(csrfToken)}" />
+      <label for="pin">请输入本机终端显示的一次性 6 位 PIN 口令：</label>
+      <input id="pin" name="pin" type="password" inputmode="numeric" pattern="\\d{6}" maxlength="6" autocomplete="off" ${isLocked ? "disabled" : "required autofocus"} placeholder="••••••" />
+      ${errorMsg ? `<div class="err">${esc(errorMsg)}</div>` : ""}
+      <button type="submit" ${isLocked ? "disabled" : ""}>确认单次授权并销毁此 PIN</button>
+    </form>
+  </div>
+</body>
+</html>`;
+}
+
+async function handleJsonRpcMessage(msg) {
+  if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
+    return {
+      jsonrpc: "2.0",
+      id: msg?.id ?? null,
+      error: { code: -32600, message: "Invalid JSON-RPC 2.0 Request" },
+    };
+  }
+
+  const { id, method, params } = msg;
+
+  // JSON-RPC Notifications (no id)
+  if (id === undefined) {
+    return null;
+  }
+
+  try {
+    switch (method) {
+      case "initialize": {
+        const requestedVersion = String(params?.protocolVersion || "2025-06-18");
+        const negotiatedVersion = SUPPORTED_MCP_VERSIONS.includes(requestedVersion)
+          ? requestedVersion
+          : SUPPORTED_MCP_VERSIONS[0];
+        console.log(
+          `[MCP] 收到客户端握手 (initialize): client=${params?.clientInfo?.name || "unknown"} version=${requestedVersion} -> ${negotiatedVersion}`
+        );
+
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            protocolVersion: negotiatedVersion,
+            capabilities: {
+              tools: { listChanged: false },
+              resources: { subscribe: false, listChanged: false },
+            },
+            serverInfo: {
+              name: "local-fs-mcp",
+              version: "0.1.0",
+            },
+            instructions:
+              "已连接到受三档权限保护的本地文件 MCP 服务。跨工作区或受限写操作会自动在用户输入框正上方弹出实时审批悬浮条并在点击允许后当场返回结果；当用户主动要求查看或切换【只读模式 / 自主处理 / 完全放行】权限选项卡时，请调用 open_permission_panel 工具。",
+          },
+        };
+      }
+
+      case "ping":
+        return { jsonrpc: "2.0", id, result: {} };
+
+      case "resources/list":
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            resources: [
+              {
+                uri: PANEL_RESOURCE_URI,
+                name: "本地文件 MCP 权限与审批控制面板",
+                description: "提供三档权限选项卡（只读/自主处理/完全放行）与越界访问实时审批界面。",
+                mimeType: "text/html;profile=mcp-app",
+                _meta: { ui: { prefersBorder: true } },
+              },
+            ],
+          },
+        };
+
+      case "resources/read": {
+        const uri = String(params?.uri || "");
+        if (uri !== PANEL_RESOURCE_URI) {
+          return {
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32602, message: `Unknown resource URI: ${uri}` },
+          };
+        }
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            contents: [
+              {
+                uri: PANEL_RESOURCE_URI,
+                mimeType: "text/html;profile=mcp-app",
+                text: buildUnifiedControlHtml({ isLocalAdmin: false }),
+                _meta: { ui: { prefersBorder: true } },
+              },
+            ],
+          },
+        };
+      }
+
+      case "tools/list":
+        console.log(`[MCP] 已向 Gemini 同步工具列表 (共 ${TOOLS.length} 项) — 连接已生效！`);
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: { tools: TOOLS },
+        };
+
+      case "tools/call": {
+        const toolName = String(params?.name || "");
+        const toolArgs = params?.arguments || {};
+        try {
+          const callResult = executeMcpTool(toolName, toolArgs);
+          return {
+            jsonrpc: "2.0",
+            id,
+            result: callResult,
+          };
+        } catch (toolErr) {
+          if (toolErr instanceof ApprovalRequiredError) {
+            const ap = toolErr.approval;
+            // 当本机原生输入框悬浮窗在线时，立即在 Gemini 输入框正上方弹出卡片并挂起等待用户点击！
+            if (isOverlayDaemonOnline()) {
+              notifyOverlay("show_approval", ap.id);
+              console.log(`[悬浮窗唤醒] 已在输入框上方弹出审批 #${ap.id}，正在等待用户点击...`);
+              const decision = await waitForApprovalDecision(ap.id, 55_000);
+              if (decision === "approved") {
+                try {
+                  const resumedResult = executeMcpTool(toolName, toolArgs);
+                  return {
+                    jsonrpc: "2.0",
+                    id,
+                    result: resumedResult,
+                  };
+                } catch (retryErr) {
+                  return {
+                    jsonrpc: "2.0",
+                    id,
+                    result: {
+                      content: [{ type: "text", text: `错误: ${retryErr.message}` }],
+                      isError: true,
+                    },
+                  };
+                }
+              }
+              if (decision === "denied") {
+                return {
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    content: [
+                      {
+                        type: "text",
+                        text: `操作已取消：用户在输入框上方的权限弹窗中点击了【拒绝】（目标路径：${ap.targetPath}）。`,
+                      },
+                    ],
+                    isError: true,
+                  },
+                };
+              }
+            }
+
+            // 无悬浮窗在线或等待超时兜底
+            return {
+              jsonrpc: "2.0",
+              id,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text:
+                      `⏸️ [需要用户审批 #${ap.id}]\n` +
+                      `原因：${ap.reason}\n` +
+                      `请求操作：${ap.toolName} -> ${ap.targetPath}\n` +
+                      `审批弹窗已超时或未响应，请告知用户点击输入框上方弹窗（或访问 http://127.0.0.1:${CONFIG.adminPort}）放行后重试。`,
+                  },
+                ],
+                isError: true,
+              },
+            };
+          }
+          return {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              content: [{ type: "text", text: `错误: ${toolErr.message}` }],
+              isError: true,
+            },
+          };
+        }
+      }
+
+      default:
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: {
+            code: -32601,
+            message: `Method not found: ${method}`,
+          },
+        };
+    }
+  } catch (err) {
+    return {
+      jsonrpc: "2.0",
+      id,
+      error: {
+        code: -32603,
+        message: err.message,
+      },
+    };
+  }
+}
+
+// ============================================================
+// 9. Public-Facing MCP + OAuth 2.1 Server (127.0.0.1:8787)
+// ============================================================
+function resolveEffectiveOrigin(req) {
+  const hostHeader = String(req.headers.host || "").toLowerCase();
+  const isProxied = Boolean(
+    req.headers["x-forwarded-proto"] || req.headers["tailscale-funnel-request"]
+  );
+  if (
+    !isProxied &&
+    (hostHeader.startsWith("127.0.0.1:") || hostHeader.startsWith("localhost:"))
+  ) {
+    return `http://${hostHeader}`;
+  }
+  return CONFIG.publicOrigin;
+}
+
+const mcpServer = http.createServer(async (req, res) => {
+  try {
+    const urlObj = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+    const pathname = urlObj.pathname;
+    const effectiveOrigin = resolveEffectiveOrigin(req);
+    const clientIp = getClientKey(req);
+
+    if (pathname !== "/health") {
+      console.log(
+        `[HTTP] ${req.method} ${pathname}${req.headers.origin ? ` (origin=${req.headers.origin})` : ""}`
+      );
+    }
+
+    // MCP Streamable HTTP 规范强制要求：校验传入 Origin 请求头防止 DNS Rebinding 与跨站攻击
+    const originResult = checkRequestOrigin(req, pathname, req.method || "GET");
+    if (!originResult.allowed) {
+      console.warn(`[Origin 拦截] method=${req.method} path=${pathname} origin=${req.headers.origin}`);
+      return sendJson(req, res, 403, {
+        error: "forbidden_origin",
+        error_description: "Untrusted Origin header rejected",
+      });
+    }
+    const corsOrigin = originResult.corsOrigin;
+
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, buildSecurityHeaders(req, {}, corsOrigin));
+      res.end();
+      return;
+    }
+
+    // 脱敏健康检查（绝不暴露本机目录路径）
+    if (req.method === "GET" && pathname === "/health") {
+      return sendJson(req, res, 200, { status: "ok" });
+    }
+
+    // RFC 9728 Protected Resource Metadata
+    if (
+      req.method === "GET" &&
+      (pathname === "/.well-known/oauth-protected-resource" ||
+        pathname === "/.well-known/oauth-protected-resource/mcp")
+    ) {
+      return sendJson(req, res, 200, {
+        resource: `${effectiveOrigin}/mcp`,
+        authorization_servers: [effectiveOrigin],
+        bearer_methods_supported: ["header"],
+        scopes_supported: ["mcp:tools"],
+      });
+    }
+
+    // RFC 8414 Authorization Server Metadata (严格仅支持 S256 PKCE)
+    if (
+      req.method === "GET" &&
+      (pathname === "/.well-known/oauth-authorization-server" ||
+        pathname === "/.well-known/openid-configuration")
+    ) {
+      return sendJson(req, res, 200, {
+        issuer: effectiveOrigin,
+        authorization_endpoint: `${effectiveOrigin}/oauth/authorize`,
+        token_endpoint: `${effectiveOrigin}/oauth/token`,
+        registration_endpoint: `${effectiveOrigin}/oauth/register`,
+        response_types_supported: ["code"],
+        grant_types_supported: ["authorization_code", "refresh_token"],
+        code_challenge_methods_supported: ["S256"],
+        token_endpoint_auth_methods_supported: [
+          "none",
+          "client_secret_post",
+          "client_secret_basic",
+        ],
+        scopes_supported: ["mcp:tools"],
+      });
+    }
+
+    // RFC 7591 Dynamic Client Registration (带速率限制 + Google 官方回调白名单强制校验)
+    if (req.method === "POST" && pathname === "/oauth/register") {
+      if (!checkRateLimit(`reg:${clientIp}`, 15, 60_000)) {
+        return sendJson(req, res, 429, { error: "too_many_requests" });
+      }
+      const raw = await readBody(req, 64 * 1024);
+      let body;
+      try {
+        body = raw ? JSON.parse(raw) : {};
+      } catch {
+        return sendJson(req, res, 400, { error: "invalid_client_metadata" });
+      }
+
+      const redirectUris = Array.isArray(body.redirect_uris) ? body.redirect_uris : [];
+      if (redirectUris.length === 0 || redirectUris.length > 10) {
+        return sendJson(req, res, 400, {
+          error: "invalid_redirect_uri",
+          error_description: "redirect_uris must be a non-empty array",
+        });
+      }
+      for (const u of redirectUris) {
+        if (!isAllowedRedirectUri(u)) {
+          return sendJson(req, res, 400, {
+            error: "invalid_redirect_uri",
+            error_description: `Disallowed redirect_uri host or scheme: ${u}`,
+          });
+        }
+      }
+
+      const authMethod = ["none", "client_secret_post", "client_secret_basic"].includes(
+        body.token_endpoint_auth_method
+      )
+        ? body.token_endpoint_auth_method
+        : "none";
+      const clientId = `mcp-${crypto.randomBytes(16).toString("hex")}`;
+      const clientSecret =
+        authMethod === "none" ? undefined : crypto.randomBytes(32).toString("hex");
+
+      const record = {
+        client_id: clientId,
+        ...(clientSecret ? { client_secret: clientSecret } : {}),
+        client_name: String(body.client_name || "Gemini MCP Client").slice(0, 80),
+        redirect_uris: redirectUris,
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+        token_endpoint_auth_method: authMethod,
+        client_id_issued_at: Math.floor(Date.now() / 1000),
+      };
+      setBoundedMap(oauthClients, clientId, record, 100);
+      persistOAuthState();
+      console.log(`[OAuth] 已验证回调白名单并注册客户端: ${record.client_name} (${clientId})`);
+      return sendJson(req, res, 201, record);
+    }
+
+    // OAuth 2.1 Authorization Endpoint (GET)
+    if (req.method === "GET" && pathname === "/oauth/authorize") {
+      const p = Object.fromEntries(urlObj.searchParams.entries());
+      const client = oauthClients.get(p.client_id || "");
+      if (!client) {
+        return sendJson(req, res, 400, {
+          error: "invalid_request",
+          error_description: "Unknown or unregistered client_id",
+        });
+      }
+      if (!p.redirect_uri || !isAllowedRedirectUri(p.redirect_uri) || !client.redirect_uris.includes(p.redirect_uri)) {
+        return sendJson(req, res, 400, {
+          error: "invalid_request",
+          error_description: "redirect_uri does not match registered whitelist",
+        });
+      }
+      if ((p.response_type || "code") !== "code") {
+        return sendJson(req, res, 400, {
+          error: "unsupported_response_type",
+          error_description: "Only response_type=code is supported",
+        });
+      }
+      const hasChallenge = Boolean(p.code_challenge);
+      const isConfidentialClient = Boolean(client.client_secret);
+      // 公共客户端（无 client_secret）强制要求 PKCE S256；
+      // 已注册的机密客户端（如 Google OAuth Broker）若携带 code_challenge 亦强制要求 S256（禁止 plain 降级）
+      if (!hasChallenge && !isConfidentialClient) {
+        return sendJson(req, res, 400, {
+          error: "invalid_request",
+          error_description: "Public clients must provide PKCE code_challenge (S256)",
+        });
+      }
+      if (hasChallenge) {
+        const method = p.code_challenge_method || "S256";
+        if (method !== "S256" || !isValidPkceChallenge(p.code_challenge)) {
+          return sendJson(req, res, 400, {
+            error: "invalid_request",
+            error_description: "PKCE requires valid code_challenge with code_challenge_method=S256",
+          });
+        }
+      }
+      if (!isValidResourceIndicator(p.resource, effectiveOrigin)) {
+        return sendJson(req, res, 400, {
+          error: "invalid_target",
+          error_description: "Invalid RFC 8707 resource indicator",
+        });
+      }
+
+      const csrfToken = crypto.randomBytes(24).toString("base64url");
+      setBoundedMap(
+        authorizeCsrfTokens,
+        csrfToken,
+        {
+          client_id: client.client_id,
+          client_name: client.client_name,
+          redirect_uri: p.redirect_uri,
+          state: p.state || "",
+          code_challenge: p.code_challenge || "",
+          scope: p.scope || "mcp:tools",
+          resource: p.resource || `${effectiveOrigin}/mcp`,
+          expiresAt: Date.now() + 10 * 60 * 1000,
+        },
+        100
+      );
+
+      // 注意：绝不在授权表单页设置 CSP form-action，因为 Chromium 会对表单 POST 后的整条多跳 302 链
+      // （oauth-redirect.googleusercontent.com -> gemini.google.com）执行拦截导致回调静默中断！
+      const isLocked = pinFailedAttempts >= MAX_PIN_ATTEMPTS;
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+      });
+      res.end(
+        renderAuthorizePage(
+          { ...p, client_name: client.client_name },
+          csrfToken,
+          isLocked ? "PIN 连续输错次数过多已自动锁定，请在本机安全管理台重置 PIN 或重启脚本。" : "",
+          isLocked
+        )
+      );
+      return;
+    }
+
+    // OAuth 2.1 Authorization Submit (POST)
+    if (req.method === "POST" && pathname === "/oauth/authorize") {
+      if (!checkRateLimit(`auth_post:${clientIp}`, 8, 60_000)) {
+        return sendJson(req, res, 429, { error: "too_many_requests" });
+      }
+      const raw = await readBody(req, 32 * 1024);
+      const form = Object.fromEntries(new URLSearchParams(raw).entries());
+      const ctx = authorizeCsrfTokens.get(form.csrf_token || "");
+      if (!ctx || ctx.expiresAt <= Date.now()) {
+        return sendJson(req, res, 403, {
+          error: "access_denied",
+          error_description: "Invalid or expired authorization session (CSRF check failed)",
+        });
+      }
+
+      if (pinFailedAttempts >= MAX_PIN_ATTEMPTS) {
+        authorizeCsrfTokens.delete(form.csrf_token);
+        return sendJson(req, res, 403, {
+          error: "access_denied",
+          error_description: "PIN locked due to repeated failed attempts",
+        });
+      }
+
+      if (!safeEqual(String(form.pin || "").trim(), activePin)) {
+        pinFailedAttempts += 1;
+        const lockedNow = pinFailedAttempts >= MAX_PIN_ATTEMPTS;
+        console.warn(`[安全告警] PIN 验证失败 (${pinFailedAttempts}/${MAX_PIN_ATTEMPTS})`);
+        res.writeHead(403, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+        });
+        res.end(
+          renderAuthorizePage(
+            ctx,
+            form.csrf_token,
+            lockedNow
+              ? "错误次数达到上限，当前 PIN 已销毁锁定！请在本机管理台重置或重启服务。"
+              : `授权口令错误（剩余尝试次数：${MAX_PIN_ATTEMPTS - pinFailedAttempts}）`,
+            lockedNow
+          )
+        );
+        return;
+      }
+
+      // 授权成功：立即销毁本次 CSRF 会话，并轮换一次性 PIN（用后即焚）
+      authorizeCsrfTokens.delete(form.csrf_token);
+      pinFailedAttempts = 0;
+      activePin = generateSecurePin();
+      console.log(`[OAuth] PIN 单次授权成功！原 PIN 已自动作废，备用新 PIN 已刷新为: ${activePin}`);
+
+      const code = crypto.randomBytes(32).toString("base64url");
+      setBoundedMap(
+        authCodes,
+        code,
+        {
+          clientId: ctx.client_id,
+          redirectUri: ctx.redirect_uri,
+          codeChallenge: ctx.code_challenge,
+          scope: ctx.scope,
+          resource: ctx.resource,
+          expiresAt: Date.now() + 3 * 60 * 1000,
+        },
+        100
+      );
+
+      const redirect = new URL(ctx.redirect_uri);
+      redirect.searchParams.set("code", code);
+      if (ctx.state) redirect.searchParams.set("state", ctx.state);
+      res.writeHead(302, {
+        Location: redirect.toString(),
+        "Cache-Control": "no-store",
+      });
+      res.end();
+      return;
+    }
+
+    // OAuth 2.1 Token Endpoint (POST)
+    if (req.method === "POST" && pathname === "/oauth/token") {
+      if (!checkRateLimit(`token:${clientIp}`, 20, 60_000)) {
+        return sendJson(req, res, 429, { error: "too_many_requests" });
+      }
+      const raw = await readBody(req, 64 * 1024);
+      const ct = req.headers["content-type"] || "";
+      let body;
+      try {
+        body = ct.includes("application/json")
+          ? JSON.parse(raw || "{}")
+          : Object.fromEntries(new URLSearchParams(raw).entries());
+      } catch {
+        return sendJson(req, res, 400, { error: "invalid_request" });
+      }
+
+      let clientId = String(body.client_id || "");
+      let clientSecret = String(body.client_secret || "");
+      const authHeader = req.headers.authorization || "";
+      if (/^Basic\s+/i.test(authHeader)) {
+        const b64 = authHeader.replace(/^Basic\s+/i, "").trim();
+        const decoded = Buffer.from(b64, "base64").toString("utf8");
+        const idx = decoded.indexOf(":");
+        if (idx >= 0) {
+          const formDecode = (s) => decodeURIComponent(s.replace(/\+/g, "%20"));
+          clientId = clientId || formDecode(decoded.slice(0, idx));
+          clientSecret = clientSecret || formDecode(decoded.slice(idx + 1));
+        }
+      }
+
+      const grantType = body.grant_type;
+      if (grantType === "authorization_code") {
+        const codeStr = String(body.code || "");
+        const record = authCodes.get(codeStr);
+        authCodes.delete(codeStr); // 单次授权码立即销毁
+
+        if (!record || record.expiresAt <= Date.now()) {
+          console.warn("[OAuth Token 拒绝] 授权码不存在或已过期");
+          return sendJson(req, res, 400, {
+            error: "invalid_grant",
+            error_description: "Invalid or expired authorization code",
+          });
+        }
+
+        const registered = oauthClients.get(record.clientId);
+        if (!registered || (clientId && clientId !== record.clientId)) {
+          console.warn(`[OAuth Token 拒绝] client_id 不匹配 (期望 ${record.clientId}, 收到 ${clientId})`);
+          return sendJson(req, res, 401, {
+            error: "invalid_client",
+            error_description: "client_id mismatch",
+          });
+        }
+
+        // 校验客户端凭据与 PKCE：
+        // 1) 若请求提供了 client_secret，必须严格匹配注册密钥；
+        // 2) 若注册为机密客户端但请求未传 client_secret，则只有当该授权码绑定并通过了强 PKCE S256 校验时才允许吗？不——
+        //    为防止任何无 PKCE 绕过：若客户端未提供 client_secret，则当它注册了 client_secret 且无 PKCE 时直接 401，
+        //    若注册了 client_secret 且未传 client_secret，同样要求必须携带正确 client_secret！
+        if (registered.client_secret) {
+          if (!clientSecret || !safeEqual(registered.client_secret, clientSecret)) {
+            console.warn(`[OAuth Token 拒绝] client_secret 校验失败 (是否为空: ${!clientSecret})`);
+            return sendJson(req, res, 401, {
+              error: "invalid_client",
+              error_description: "Valid client_secret required",
+            });
+          }
+        }
+
+        if (record.redirectUri && body.redirect_uri && body.redirect_uri !== record.redirectUri) {
+          console.warn(`[OAuth Token 拒绝] redirect_uri 不一致 (${body.redirect_uri} vs ${record.redirectUri})`);
+          return sendJson(req, res, 400, {
+            error: "invalid_grant",
+            error_description: "redirect_uri mismatch",
+          });
+        }
+
+        // 公共客户端或携带了 codeChallenge 的授权码强制校验 PKCE S256
+        if (record.codeChallenge || !registered.client_secret) {
+          if (!verifyPkceS256(String(body.code_verifier || ""), record.codeChallenge)) {
+            console.warn(
+              `[OAuth Token 拒绝] PKCE S256 校验未通过 (verifier长度: ${String(body.code_verifier || "").length})`
+            );
+            return sendJson(req, res, 400, {
+              error: "invalid_grant",
+              error_description: "PKCE S256 verification failed",
+            });
+          }
+        }
+
+        if (body.resource && !isValidResourceIndicator(body.resource, effectiveOrigin)) {
+          console.warn(`[OAuth Token 拒绝] resource 参数不匹配 (${body.resource})`);
+          return sendJson(req, res, 400, {
+            error: "invalid_target",
+            error_description: "Invalid resource indicator",
+          });
+        }
+
+        const accessToken = crypto.randomBytes(32).toString("base64url");
+        const refreshToken = crypto.randomBytes(32).toString("base64url");
+        const expiresIn = 86400;
+        setBoundedMap(
+          accessTokens,
+          accessToken,
+          {
+            clientId: record.clientId,
+            scope: record.scope,
+            resource: record.resource,
+            expiresAt: Date.now() + expiresIn * 1000,
+          },
+          200
+        );
+        setBoundedMap(
+          refreshTokens,
+          refreshToken,
+          {
+            clientId: record.clientId,
+            scope: record.scope,
+            resource: record.resource,
+            expiresAt: Date.now() + 30 * 86400 * 1000,
+          },
+          200
+        );
+        persistOAuthState();
+        console.log(`[OAuth] 已签发并加密持久化 Access Token & Refresh Token`);
+
+        return sendJson(req, res, 200, {
+          access_token: accessToken,
+          token_type: "Bearer",
+          expires_in: expiresIn,
+          refresh_token: refreshToken,
+          scope: record.scope,
+        });
+      }
+
+      if (grantType === "refresh_token") {
+        const oldRefresh = String(body.refresh_token || "");
+        const rec = refreshTokens.get(oldRefresh);
+        refreshTokens.delete(oldRefresh); // OAuth 2.1 Refresh Token Rotation: 单次使用立即轮换
+
+        if (!rec || rec.expiresAt <= Date.now()) {
+          persistOAuthState();
+          return sendJson(req, res, 400, {
+            error: "invalid_grant",
+            error_description: "Invalid or expired refresh token",
+          });
+        }
+
+        const registered = oauthClients.get(rec.clientId);
+        if (!registered || (clientId && clientId !== rec.clientId)) {
+          return sendJson(req, res, 401, { error: "invalid_client" });
+        }
+        if (registered.client_secret) {
+          if (!clientSecret || !safeEqual(registered.client_secret, clientSecret)) {
+            return sendJson(req, res, 401, { error: "invalid_client" });
+          }
+        }
+
+        const newAccessToken = crypto.randomBytes(32).toString("base64url");
+        const newRefreshToken = crypto.randomBytes(32).toString("base64url");
+        const expiresIn = 86400;
+        setBoundedMap(
+          accessTokens,
+          newAccessToken,
+          {
+            clientId: rec.clientId,
+            scope: rec.scope,
+            resource: rec.resource,
+            expiresAt: Date.now() + expiresIn * 1000,
+          },
+          200
+        );
+        setBoundedMap(
+          refreshTokens,
+          newRefreshToken,
+          {
+            clientId: rec.clientId,
+            scope: rec.scope,
+            resource: rec.resource,
+            expiresAt: Date.now() + 30 * 86400 * 1000,
+          },
+          200
+        );
+        persistOAuthState();
+
+        return sendJson(req, res, 200, {
+          access_token: newAccessToken,
+          token_type: "Bearer",
+          expires_in: expiresIn,
+          refresh_token: newRefreshToken,
+          scope: rec.scope,
+        });
+      }
+
+      return sendJson(req, res, 400, { error: "unsupported_grant_type" });
+    }
+
+    // MCP Streamable HTTP Endpoint (/mcp)
+    if (pathname === "/mcp") {
+      const token = extractBearerToken(req);
+      const tokenRecord = token ? accessTokens.get(token) : null;
+      if (!tokenRecord || tokenRecord.expiresAt <= Date.now()) {
+        if (token) accessTokens.delete(token);
+        return sendJson(
+          req,
+          res,
+          401,
+          { error: "unauthorized", message: "Valid Bearer token required" },
+          {
+            "WWW-Authenticate": `Bearer realm="local-fs-mcp", resource_metadata="${effectiveOrigin}/.well-known/oauth-protected-resource"`,
+          }
+        );
+      }
+
+      if (req.method === "DELETE") {
+        const sid = String(req.headers["mcp-session-id"] || "");
+        if (sid && !revokedSessions.has(sid)) {
+          mcpSessions.delete(sid);
+          setBoundedMap(revokedSessions, sid, Date.now(), 500);
+          res.writeHead(200, buildSecurityHeaders(req, {}, corsOrigin));
+          res.end();
+          return;
+        }
+        return sendJson(req, res, 404, { error: "session_not_found" }, {}, corsOrigin);
+      }
+
+      if (req.method === "GET") {
+        res.writeHead(405, buildSecurityHeaders(req, { Allow: "POST, DELETE, OPTIONS" }, corsOrigin));
+        res.end();
+        return;
+      }
+
+      if (req.method === "POST") {
+        const raw = await readBody(req);
+        let payload;
+        try {
+          payload = JSON.parse(raw);
+        } catch {
+          return sendJson(req, res, 400, {
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32700, message: "Parse error" },
+          });
+        }
+
+        const isInitRequest = Array.isArray(payload)
+          ? payload.some((m) => m && m.method === "initialize")
+          : payload && payload.method === "initialize";
+
+        let sessionId = String(req.headers["mcp-session-id"] || "");
+        if (isInitRequest) {
+          sessionId = crypto.randomUUID();
+          setBoundedMap(mcpSessions, sessionId, { createdAt: Date.now() }, 200);
+        } else if (sessionId) {
+          if (revokedSessions.has(sessionId)) {
+            return sendJson(req, res, 404, {
+              jsonrpc: "2.0",
+              id: null,
+              error: { code: -32001, message: "Session terminated" },
+            });
+          }
+          if (!mcpSessions.has(sessionId)) {
+            // 服务重启后允许持有合法持久化 Bearer Token 的客户端无缝续接会话
+            setBoundedMap(mcpSessions, sessionId, { createdAt: Date.now() }, 200);
+          }
+        }
+
+        const extraHeaders = sessionId ? { "Mcp-Session-Id": sessionId } : {};
+
+        if (Array.isArray(payload)) {
+          if (payload.length === 0) {
+            return sendJson(req, res, 400, {
+              jsonrpc: "2.0",
+              id: null,
+              error: { code: -32600, message: "Empty batch" },
+            });
+          }
+          const responses = (await Promise.all(payload.map(handleJsonRpcMessage))).filter(Boolean);
+          if (responses.length === 0) {
+            res.writeHead(202, buildSecurityHeaders(req, extraHeaders));
+            res.end();
+            return;
+          }
+          return sendJson(req, res, 200, responses, extraHeaders);
+        }
+
+        const response = await handleJsonRpcMessage(payload);
+        if (!response) {
+          res.writeHead(202, buildSecurityHeaders(req, extraHeaders));
+          res.end();
+          return;
+        }
+        return sendJson(req, res, 200, response, extraHeaders);
+      }
+    }
+
+    return sendJson(req, res, 404, { error: "not_found" });
+  } catch (err) {
+    console.error("[Server Error]", err);
+    return sendJson(req, res, 500, { error: "internal_error" });
+  }
+});
+
+// ============================================================
+// 10. Local-Only Security Console (127.0.0.1:8788, Never Exposed to Funnel)
+// ============================================================
+const localAdminServer = http.createServer(async (req, res) => {
+  try {
+    // 物理强制仅接受本机回环连接
+    const remote = req.socket.remoteAddress || "";
+    if (remote !== "127.0.0.1" && remote !== "::1" && remote !== "::ffff:127.0.0.1") {
+      res.writeHead(403);
+      res.end("Forbidden");
+      return;
+    }
+
+    const urlObj = new URL(req.url || "/", `http://127.0.0.1:${CONFIG.adminPort}`);
+
+    if (req.method === "GET" && urlObj.pathname === "/") {
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Frame-Options": "DENY",
+      });
+      res.end(buildUnifiedControlHtml({ isLocalAdmin: true }));
+      return;
+    }
+
+    // 供本机原生输入框悬浮条 (overlay.ps1) 使用的专属长轮询与控制接口
+    if (req.method === "GET" && urlObj.pathname === "/api/overlay-wait") {
+      const ovTok = String(req.headers["x-overlay-token"] || "");
+      if (!safeEqual(ovTok, OVERLAY_SECRET)) {
+        res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: "Forbidden" }));
+        return;
+      }
+      lastOverlayPollAt = Date.now();
+      const clientSeq = Number(urlObj.searchParams.get("seq") || 0);
+      if (clientSeq < overlaySeq) {
+        res.writeHead(200, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+        });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            seq: overlaySeq,
+            event: clientSeq === 0 ? "init" : lastOverlayEvent,
+            snapshot: getPanelSnapshot("", false),
+          })
+        );
+        return;
+      }
+
+      const waiter = {
+        res,
+        timer: setTimeout(() => {
+          overlayPollWaiters.delete(waiter);
+          try {
+            res.writeHead(200, {
+              "Content-Type": "application/json; charset=utf-8",
+              "Cache-Control": "no-store",
+            });
+            res.end(
+              JSON.stringify({
+                ok: true,
+                seq: overlaySeq,
+                event: "heartbeat",
+                snapshot: getPanelSnapshot("", false),
+              })
+            );
+          } catch {}
+        }, 15_000),
+      };
+      overlayPollWaiters.add(waiter);
+      req.on("close", () => {
+        clearTimeout(waiter.timer);
+        overlayPollWaiters.delete(waiter);
+      });
+      return;
+    }
+
+    if (req.method === "POST" && urlObj.pathname === "/api/decision") {
+      const csrf = String(req.headers["x-admin-csrf"] || "");
+      const ovTok = String(req.headers["x-overlay-token"] || "");
+      const validAuth =
+        (csrf && safeEqual(csrf, LOCAL_ADMIN_CSRF)) ||
+        (ovTok && safeEqual(ovTok, OVERLAY_SECRET));
+      if (!validAuth) {
+        res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: "Invalid local auth token" }));
+        return;
+      }
+      const raw = await readBody(req, 32 * 1024);
+      const body = raw ? JSON.parse(raw) : {};
+      if (body.action === "reset_pin") {
+        activePin = generateSecurePin();
+        pinFailedAttempts = 0;
+        console.log(`[PIN 重置] 已生成新的 6 位授权 PIN: ${activePin}`);
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            message: `已刷新一次性 PIN: ${activePin}`,
+            snapshot: getPanelSnapshot("", true),
+          })
+        );
+        return;
+      }
+      const outcome = applyUserControlDecision(body);
+      outcome.snapshot = getPanelSnapshot("", true);
+      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify(outcome));
+      return;
+    }
+
+    res.writeHead(404);
+    res.end("Not Found");
+  } catch (err) {
+    res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ ok: false, error: err.message }));
+  }
+});
+
+// 定期清理过期会话与授权码，杜绝内存驻留泄漏
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of authCodes.entries()) if (v.expiresAt <= now) authCodes.delete(k);
+  for (const [k, v] of authorizeCsrfTokens.entries()) if (v.expiresAt <= now) authorizeCsrfTokens.delete(k);
+  for (const [k, v] of accessTokens.entries()) if (v.expiresAt <= now) accessTokens.delete(k);
+  for (const [k, v] of refreshTokens.entries()) if (v.expiresAt <= now) refreshTokens.delete(k);
+  for (const [k, v] of oneTimeGrants.entries()) if (v.expiresAt <= now) oneTimeGrants.delete(k);
+  for (const [k, v] of pendingApprovals.entries()) if (v.expiresAt <= now) pendingApprovals.delete(k);
+}, 60_000).unref();
+
+mcpServer.listen(CONFIG.port, CONFIG.host, () => {
+  localAdminServer.listen(CONFIG.adminPort, CONFIG.host, () => {
+    fs.writeFileSync(OVERLAY_TOKEN_PATH, OVERLAY_SECRET, { mode: 0o600 });
+    console.log("============================================================");
+    console.log("  🛡️ 本地文件 MCP 服务器 v0.1.0 (Experimental) 已启动");
+    console.log("============================================================");
+    console.log(`  公网固定入口 : ${CONFIG.publicOrigin}/mcp`);
+    console.log(`  本地 MCP监听 : http://${CONFIG.host}:${CONFIG.port}/mcp`);
+    console.log(`  本机权限面板 : http://${CONFIG.host}:${CONFIG.adminPort}`);
+    console.log(`  默认主工作区 : ${WORKSPACE_REAL}`);
+    console.log(`  当前权限档位 : ${PERMISSION_MODES[currentPermissionMode].label} (${currentPermissionMode})`);
+    console.log(`  一次性授权PIN: ${activePin}`);
+    console.log("============================================================");
+  });
+});
