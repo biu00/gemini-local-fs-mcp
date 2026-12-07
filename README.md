@@ -74,26 +74,37 @@ server.mjs (零依赖 Node.js MCP + OAuth 2.1 + 沙箱策略引擎)
 | `delete_file` | 安全删除文件（移入 `.data/trash/` 回收站） |
 | `search_files` | 按文件名或文本内容关键词搜索目录 |
 
-### ⚡ 快速开始（3 步）
+### ⚡ 快速开始（真正零前置一键跑起）
 
-#### 环境要求
-- Windows 10 / 11
-- [Node.js](https://nodejs.org/) 18+
-- [Tailscale](https://tailscale.com/) 客户端（免费个人账号即可，已登录并处于 `Connected` 状态，并在 Tailscale 后台启用 Funnel）
+#### 🤖 懒人推荐：扔给 AI Agent 一键自动部署
+如果你正在用 **Antigravity / Claude Code / Codex / Cursor / OpenCode** 等 Coding Agent，直接复制下面这句话发给它即可全自动部署：
 
-#### 步骤 1：克隆仓库并准备配置
+```text
+请帮我从 https://github.com/biu00/gemini-local-fs-mcp 克隆并部署 Gemini LocalFS MCP：
+1. 克隆仓库到合适的目录，并用 PowerShell 运行 `powershell -ExecutionPolicy Bypass -File .\start.ps1`；
+2. 脚本会自动通过 winget 安装缺失的 Node.js 与 Tailscale，并在未登录时拉起 Tailscale 登录（需要我手动在浏览器点击登录或开通 Funnel 链接时请暂停提醒我）；
+3. 启动成功后，把终端输出的「Gemini 绑定入口 URL」和「6 位一次性授权 PIN」直接发给我。
+```
+
+#### 🛠️ 手动一键启动（脚本自动装依赖）
+- **环境要求**：Windows 10 / 11（`start.ps1` 会自动检测并通过 `winget` 一键安装缺失的 **Node.js LTS** 与 **Tailscale** 客户端，未登录时自动拉起浏览器登录，**无需手动提前安装**）。
+
+#### 步骤 1：获取代码（克隆或下载 Release 压缩包）
 ```powershell
 git clone https://github.com/biu00/gemini-local-fs-mcp.git
 cd gemini-local-fs-mcp
 ```
-*(可选)* 复制 `config.example.json` 为 `config.json` 并修改 `workspaceDir` 为你想授权的目录（默认首次运行 `.\start.ps1` 会自动生成 `config.json` 并自动读取你的 Tailscale 域名）。
+*(可选)* 复制 `config.example.json` 为 `config.json` 并修改 `workspaceDir` 为你想授权的目录（默认首次运行 `.\start.ps1` 会自动生成 `config.json` 并动态识别你的 Tailscale 域名）。
 
-#### 步骤 2：一键启动服务与悬浮审批窗
+#### 步骤 2：一键启动（自动装前置 + 自动拉起登录 + 后台运行）
 ```powershell
 .\start.ps1
+# 若 Windows PowerShell 5.1 首次提示「在此系统上禁止运行脚本」，请用以下命令运行：
+powershell -ExecutionPolicy Bypass -File .\start.ps1
 ```
-- 脚本会后台静默启动 `server.mjs` + `overlay.ps1` 悬浮窗 + `tailscale funnel --bg 8787`，并默认配置开机无感自启（如不需要开机自启，请运行 `.\start.ps1 -NoAutostart`）。
-- 记下终端面板直接打印的 **Gemini 绑定入口**（如 `https://your-pc.tailxxxx.ts.net/mcp`）与 **一次性 6 位授权 PIN**（后续也可随时在本机浏览器打开 `http://127.0.0.1:8788` 查看或刷新 PIN）。
+- 若本机未装 Node.js / Tailscale，脚本会自动调用 `winget` 安装；若 Tailscale 尚未登录，会自动打开浏览器等你点完登录后无缝继续；
+- 启动后会后台静默运行 `server.mjs` + `overlay.ps1` 悬浮窗 + `tailscale funnel --bg 8787`，并默认配置开机无感自启（不需要自启可加 `-NoAutostart`）；
+- 记下终端面板直接打印的 **Gemini 绑定入口**（如 `https://your-pc.tailxxxx.ts.net/mcp`）与 **一次性 6 位授权 PIN**（后续也可随时在 `http://127.0.0.1:8788` 查看或刷新 PIN）。
 
 #### 步骤 3：在 Gemini 中绑定 MCP 服务器
 1. 打开 **Gemini 网页端** 或 **Gemini Windows 客户端**；
@@ -156,23 +167,33 @@ cd gemini-local-fs-mcp
 | `delete_file` | Soft-deletes a file by moving it into `.data/trash/` |
 | `search_files` | Searches workspace files by filename or text content |
 
-### ⚡ Quick Start
+### ⚡ Quick Start (Zero-Friction Auto-Bootstrap)
 
-#### Prerequisites
-- Windows 10 / 11
-- [Node.js](https://nodejs.org/) 18+
-- [Tailscale](https://tailscale.com/) desktop client (free Personal plan, signed in & connected, with Funnel enabled in your Tailscale admin console)
+#### 🤖 One-Prompt AI Agent Deployment (Recommended)
+Using **Antigravity / Claude Code / Codex / Cursor / OpenCode**? Just paste this prompt to your Agent:
 
-#### 1. Clone the repository
+```text
+Please clone and deploy Gemini LocalFS MCP from https://github.com/biu00/gemini-local-fs-mcp:
+1. Clone the repo and run `powershell -ExecutionPolicy Bypass -File .\start.ps1`.
+2. The script automatically installs Node.js and Tailscale via winget if missing and launches Tailscale login — pause and prompt me whenever I need to sign in to Tailscale or click Enable on the Funnel link in my browser.
+3. Once running, give me the printed Gemini MCP endpoint URL and the 6-digit one-time PIN.
+```
+
+#### 🛠️ Manual One-Click Launch
+- **Prerequisites**: Windows 10 / 11 only — `start.ps1` automatically installs missing **Node.js LTS** and **Tailscale** via `winget`, and guides you through Tailscale sign-in automatically.
+
+#### 1. Clone the repository (or download the Release zip)
 ```powershell
 git clone https://github.com/biu00/gemini-local-fs-mcp.git
 cd gemini-local-fs-mcp
 ```
 *(Optional)* Copy `config.example.json` to `config.json` and customize `workspaceDir`. If omitted, `start.ps1` automatically creates `config.json` and detects your Tailscale Funnel hostname on first launch.
 
-#### 2. Start the server & floating overlay
+#### 2. Run one-click bootstrap & launch
 ```powershell
 .\start.ps1
+# If Windows PowerShell 5.1 blocks script execution by default policy, run:
+powershell -ExecutionPolicy Bypass -File .\start.ps1
 ```
 *(Use `.\start.ps1 -NoAutostart` if you do not want Windows startup autolaunch.)*
 
