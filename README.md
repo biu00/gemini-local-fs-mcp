@@ -73,6 +73,8 @@ server.mjs (零依赖 Node.js MCP + OAuth 2.1 + 沙箱策略引擎)
 | `edit_file` | 精准局部文本替换（修改前自动备份） |
 | `delete_file` | 安全删除文件（移入 `.data/trash/` 回收站） |
 | `search_files` | 按文件名或文本内容关键词搜索目录 |
+| `run_command` | 执行本机 PowerShell 或 Git 命令（支持超时与输出截断；非「完全放行」档位下每次执行均需弹窗人工审批） |
+| `run_command` | 在本机执行 PowerShell 或 Git 命令，返回退出码 / stdout / stderr（非「完全放行」档位下每次需悬浮审批放行） |
 
 ### ⚡ 快速开始（真正零前置一键跑起）
 
@@ -122,9 +124,21 @@ powershell -ExecutionPolicy Bypass -File .\start.ps1
 .\stop.ps1 -RemoveAutostart
 ```
 
-### ⚠️ 注意事项
+### 🛡️ 功能与危险边界说明
+
+| 维度 | 说明 |
+|---|---|
+| **已实现能力** | 授权工作区内文件浏览、分段读取、创建/覆盖、局部精准替换、软删除、文件名/内容搜索，以及本机 PowerShell / Git 命令执行（`run_command`）与 Windows 悬浮三档权限审批窗。 |
+| **内置安全护栏** | ① 文件工具硬拦截系统目录（`C:\Windows`、`.ssh`、`.aws`、浏览器配置、本服务源码与 `.data/`）；② 写/改前自动备份到 `.data/backups/`，删文件移入 `.data/trash/`；③ 默认 `auto_workspace` 档位下，**工作区外文件访问**与**每一条 `run_command` 命令**均强制弹窗人工审批；④ OAuth 2.1 + PKCE S256 + 一次性 6 位 PIN 防爆破。 |
+| **明确危险边界（必读）** | ① **`run_command` 运行在当前 Windows 用户权限下，并非 OS 级沙箱容器**：虽然对受保护路径做了显式字符串拦截，但 PowerShell 理论上仍可能通过脚本/混淆间接读写当前用户有权限的文件或访问网络；② **开启 `full_access` 将跳过命令与越界审批**：若在对话中让 Gemini 浏览不可信网页或处理陌生文档，存在 **提示词注入（Prompt Injection）** 触发危险命令的风险；③ **仅限个人本机自用**：请勿将本服务暴露给多人共用或部署在生产服务器。 |
+
+### ⚠️ 安全提示与常见问题（FAQ）
 - **不要把 `.data/` 和 `config.json` 提交到公开仓库**（已在 `.gitignore` 中自动忽略）。
-- 如果使用代理软件的 **TUN 模式**，请将 `100.64.0.0/10` 与 `*.ts.net` 加入代理直连/绕过规则，避免与 Tailscale 路由冲突。
+- **关于 `run_command`（PowerShell / Git）安全提醒**：PowerShell 命令具有较高本机执行权限。**日常请务必保持默认的「自主处理」或「只读」审批模式**，每次在悬浮卡片确认命令内容后再放行；除非完全信任当前会话上下文，**请勿随意开启「完全放行 (`full_access`)」**，以防外部网页/文档中的提示词注入风险。
+- **如果使用代理软件的 TUN 模式**：请将 `100.64.0.0/10` 与 `*.ts.net` 加入代理直连/绕过规则，避免与 Tailscale 路由冲突。
+- **Q：在 Gemini Windows 客户端删除并重新绑定同一个 MCP 网址时，提示「必须关联账号才能使用此自定义应用。请重试」怎么办？**
+  - **A**：这是 Gemini Windows 客户端（BETA）自身的 OAuth 回调缓存问题。解决方法：① 确认默认浏览器已登录与客户端**相同的 Google 账号**；② 直接在 **Chrome 浏览器打开 `https://gemini.google.com`** 完成绑定（网页端绑好后，重启 Windows 客户端即自动同步生效）；③ 或彻底退出并重开 Gemini Windows 客户端再试。
+- `run_command` 属于**本机命令执行**能力：非「完全放行」档位下每次调用都会挂起，等你在悬浮卡片点击「单次放行」（同一命令 5 分钟内可复用一次）；命令文本中出现本服务源码目录或 `.data` 会被直接拒绝（防止用一条 shell 命令绕过文件层硬禁区）；默认超时 60 秒、输出上限 200KB。
 
 ---
 
@@ -166,6 +180,8 @@ powershell -ExecutionPolicy Bypass -File .\start.ps1
 | `edit_file` | Performs exact targeted text replacement (auto-backup before edit) |
 | `delete_file` | Soft-deletes a file by moving it into `.data/trash/` |
 | `search_files` | Searches workspace files by filename or text content |
+| `run_command` | Runs local PowerShell or Git commands (with timeout & output caps; requires interactive approval unless in `full_access` mode) |
+| `run_command` | Runs local PowerShell or Git commands and returns exit code / stdout / stderr (each call needs overlay approval unless in Full Access) |
 
 ### ⚡ Quick Start (Zero-Friction Auto-Bootstrap)
 
@@ -209,6 +225,20 @@ powershell -ExecutionPolicy Bypass -File .\start.ps1
 .\stop.ps1
 .\stop.ps1 -RemoveAutostart
 ```
+
+### 🛡️ Capabilities & Risk Boundaries
+
+| Area | Details |
+|---|---|
+| **Capabilities** | Directory listing, line-range file reading, create/overwrite, targeted edits, soft-delete, filename/content search, local PowerShell & Git execution (`run_command`), and a Windows floating 3-tier approval overlay. |
+| **Built-in Safeguards** | 1) File tools hard-block system/credential paths (`C:\Windows`, `.ssh`, `.aws`, browser profiles, server source & `.data/`); 2) Auto-backup to `.data/backups/` before overwrite/edit, soft-delete to `.data/trash/`; 3) Under default `auto_workspace` mode, **all out-of-workspace file access and every `run_command` call require explicit human approval**; 4) OAuth 2.1 + PKCE S256 + one-time 6-digit PIN with lockout. |
+| **Risk Boundaries (Read Carefully)** | 1) **`run_command` runs with your current Windows user privileges (not an OS/VM sandbox)**: despite explicit protected-path checks, obfuscated or indirect PowerShell commands can still access files or network resources available to your user account; 2) **`full_access` bypasses approval prompts**: browsing untrusted web pages or opening untrusted documents in Gemini while in `full_access` mode carries **Prompt Injection** risk; 3) **Personal local use only**: do not share your endpoint with other users or deploy on production servers. |
+
+### ⚠️ Security Notice & Troubleshooting (FAQ)
+- **`run_command` Safety Warning**: PowerShell commands can execute arbitrary local actions. **Always keep the default `auto_workspace` or `read_only` approval mode** and review commands in the approval card before allowing them. Avoid leaving `full_access` enabled when working with untrusted web pages or files (prompt injection risk).
+- **VPN / TUN Mode**: Add `100.64.0.0/10` and `*.ts.net` to your proxy bypass/direct list so Tailscale routing is not disrupted.
+- **Q: Re-linking the same MCP URL in the Gemini Windows Desktop App fails with `"Account linking is required to use this custom app. Please try again."`?**
+  - **A**: This is a known OAuth callback cache quirk in the Gemini Windows BETA client. Make sure your default browser is signed into the **same Google account**, then link the MCP URL once in **Chrome at `https://gemini.google.com`** — once linked on web, restart the Windows Desktop App and it will sync automatically.
 
 ### 📄 License
 

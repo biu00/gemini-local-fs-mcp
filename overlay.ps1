@@ -381,8 +381,8 @@ $HttpClient = New-Object System.Net.Http.HttpClient
 $HttpClient.Timeout = [TimeSpan]::FromSeconds(25)
 
 function Get-OverlayToken {
-  if (Test-Path $TokenPath) {
-    return (Get-Content -Path $TokenPath -Raw -Encoding UTF8).Trim()
+  if ([System.IO.File]::Exists($TokenPath)) {
+    return [System.IO.File]::ReadAllText($TokenPath, [System.Text.Encoding]::UTF8).Trim()
   }
   return ""
 }
@@ -638,7 +638,7 @@ function Render-Snapshot($snap) {
     }
     $Script:CurrentApprovalId = $newId
     $Script:HasPending = $true
-    $opKind = if ($item.isWrite) { "写入/修改" } else { "只读查看" }
+    $opKind = if ($item.toolName -eq "run_command") { "执行命令" } elseif ($item.isWrite) { "写入/修改" } else { "只读查看" }
     $ApprovalHeader.Text = "请求执行：$($item.toolName)（$opKind）"
     $ApprovalReason.Text = [string]$item.reason
     $ApprovalPath.Text = [string]$item.targetPath
@@ -843,5 +843,7 @@ try {
   $null = $App.Run()
 } catch {
   $errLog = Join-Path $ScriptDir ".data\overlay-error.log"
-  Add-Content -Path $errLog -Value "[$(Get-Date -Format o)] $($_.Exception.ToString())" -Encoding UTF8
+  try {
+    [System.IO.File]::AppendAllText($errLog, "[$(Get-Date -Format o)] $($_.Exception.ToString())`r`n", [System.Text.Encoding]::UTF8)
+  } catch {}
 }

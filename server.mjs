@@ -546,9 +546,10 @@ class ApprovalRequiredError extends Error {
   }
 }
 
-function createOrReuseApproval({ toolName, isWrite, targetPath, reason, summary }) {
+function createOrReuseApproval({ toolName, isWrite, targetPath, reason, summary, kind = "path", normKey = "" }) {
   const now = Date.now();
-  const normTarget = path.resolve(targetPath).toLowerCase();
+  // 默认以路径做唯一键；命令类审批由调用方传入派生键，避免把命令文本当成路径解析
+  const normTarget = normKey || path.resolve(targetPath).toLowerCase();
   for (const existing of pendingApprovals.values()) {
     if (
       existing.status === "pending" &&
@@ -566,6 +567,7 @@ function createOrReuseApproval({ toolName, isWrite, targetPath, reason, summary 
     id,
     toolName,
     isWrite,
+    kind,
     targetPath,
     parentDir: fs.existsSync(targetPath) && fs.statSync(targetPath).isDirectory()
       ? targetPath
@@ -809,8 +811,14 @@ function applyUserControlDecision(params) {
       };
     }
 
-    // 二次校验硬禁区
-    assertNotHardBlocked(item.targetPath, item.targetPath, item.targetPath, item.isWrite);
+    // 命令类审批的 targetPath 是命令文本而非文件路径：跳过路径红线二次校验，且不提供“信任目录”升级
+    const isCommandApproval = item.kind === "run_command" || item.toolName === "run_command";
+    const effectiveAction =
+      action === "approve_dir" && isCommandApproval ? "approve_once" : action;
+
+    if (!isCommandApproval) {
+      assertNotHardBlocked(item.targetPath, item.targetPath, item.targetPath, item.isWrite);
+    }
 
     item.status = "approved";
     pendingApprovals.delete(approvalId);
@@ -829,7 +837,7 @@ function applyUserControlDecision(params) {
       200
     );
 
-    if (action === "approve_dir") {
+    if (effectiveAction === "approve_dir") {
       const dirToTrust = fs.realpathSync(
         fs.existsSync(item.parentDir) ? item.parentDir : WORKSPACE_REAL
       );
@@ -861,10 +869,10 @@ function applyUserControlDecision(params) {
     notifyOverlay("sync");
     return {
       ok: true,
-      decision: action,
+      decision: effectiveAction,
       approval: item,
       message:
-        action === "approve_dir"
+        effectiveAction === "approve_dir"
           ? `已信任目录 ${item.parentDir} 并放行本次操作`
           : `已单次放行: ${item.targetPath}`,
       snapshot: getPanelSnapshot(),
@@ -884,6 +892,142 @@ function applyUserControlDecision(params) {
   }
 
   throw new Error(`未知的控制动作: ${action}`);
+}
+
+// ============================================================
+// 4.5 Command Execution Layer (run_command: PowerShell / Git)
+// ============================================================
+const RUN_COMMAND_DEFAULT_TIMEOUT_MS = 60_000;
+const RUN_COMMAND_MAX_TIMEOUT_MS = 300_000;
+const RUN_COMMAND_MAX_OUTPUT_BYTES = 200 * 1024;
+const RUN_COMMAND_MAX_COMMAND_CHARS = 2000;
+
+// 一条 shell 命令天然可以绕过文件层硬禁区，因此这里对「本服务源码目录 + .data 凭据」单独设防
+const RUN_COMMAND_PROTECTED_DIRS = [SERVER_REAL_DIR, DATA_DIR];
+
+function assertCommandNotSelfDestructive(command, cwdAbs) {
+  const lowerCmd = String(command || "").toLowerCase();
+  for (const dir of RUN_COMMAND_PROTECTED_DIRS) {
+    const lowerDir = path.resolve(dir).toLowerCase();
+    if (lowerCmd.includes(lowerDir) || lowerCmd.includes(dir.toLowerCase().replace(/\\/g, "/"))) {
+      throw new Error(
+        `安全拒绝：命令中出现了受保护路径 (${dir})。本服务源码与 .data 加密凭据不允许通过 run_command 操作，请改用文件工具或手动执行`
+      );
+    }
+    if (cwdAbs && isInsideDir(cwdAbs, dir)) {
+      throw new Error(`安全拒绝：工作目录 ${cwdAbs} 位于受保护区域，请更换 cwd`);
+    }
+  }
+}
+
+// Git 模式不经过任何 shell，参数按空白切分（支持双/单引号包裹），避免 cmd 解析带来的管道注入
+function splitGitArgs(raw) {
+  const tokens = [];
+  let cur = "";
+  let quote = null;
+  for (const ch of String(raw || "")) {
+    if (quote) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      if (cur) {
+        tokens.push(cur);
+        cur = "";
+      }
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur) tokens.push(cur);
+  return tokens;
+}
+
+function trimCommandOutput(text) {
+  const raw = String(text || "");
+  if (Buffer.byteLength(raw, "utf8") <= RUN_COMMAND_MAX_OUTPUT_BYTES) {
+    return { text: raw, truncated: false };
+  }
+  const buf = Buffer.from(raw, "utf8");
+  return {
+    text: `${buf.subarray(0, RUN_COMMAND_MAX_OUTPUT_BYTES).toString("utf8")}\n...[输出超出 ${RUN_COMMAND_MAX_OUTPUT_BYTES} bytes，已截断]`,
+    truncated: true,
+  };
+}
+
+function executeShellCommand({ command, shell, cwdAbs, timeoutMs }) {
+  const startedAt = Date.now();
+  let file;
+  let argv;
+
+  if (shell === "git") {
+    file = "git.exe";
+    argv = ["-c", "core.quotepath=false", ...splitGitArgs(command)];
+  } else {
+    file = "powershell.exe";
+    argv = [
+      "-NoLogo",
+      "-NoProfile",
+      "-NonInteractive",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-Command",
+      `$ErrorActionPreference = 'Continue'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; ${command}`,
+    ];
+  }
+
+  let stdout = "";
+  let stderr = "";
+  let exitCode = 0;
+  let timedOut = false;
+  let overflowed = false;
+
+  try {
+    stdout = execFileSync(file, argv, {
+      cwd: cwdAbs,
+      timeout: timeoutMs,
+      maxBuffer: RUN_COMMAND_MAX_OUTPUT_BYTES,
+      windowsHide: true,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  } catch (err) {
+    stdout = err?.stdout ? String(err.stdout) : "";
+    stderr = err?.stderr ? String(err.stderr) : "";
+    exitCode = typeof err?.status === "number" ? err.status : 1;
+    timedOut = err?.code === "ETIMEDOUT" || /timed? ?out/i.test(String(err?.message || ""));
+    overflowed = err?.code === "ENOBUFS";
+    if (overflowed) {
+      // 只是输出超过读取上限，命令本身未必失败，不应报成非 0 退出码
+      exitCode = 0;
+      if (!stderr) {
+        stderr = `输出超过 ${RUN_COMMAND_MAX_OUTPUT_BYTES} bytes 读取上限，已截断处理`;
+      }
+    }
+    if (err?.code === "ENOENT") {
+      stderr =
+        shell === "git"
+          ? "未找到 git.exe：请确认已安装 Git 并已加入 PATH（可用 shell='powershell' 执行 'git --version' 进一步排查）"
+          : "未找到 powershell.exe：请确认当前系统可用 Windows PowerShell";
+    } else if (!stderr && !timedOut && !overflowed && err?.message) {
+      stderr = String(err.message);
+    }
+  }
+
+  return {
+    file,
+    stdout,
+    stderr,
+    exitCode: timedOut ? 124 : exitCode,
+    timedOut,
+    overflowed,
+    durationMs: Date.now() - startedAt,
+  };
 }
 
 // ============================================================
@@ -1112,6 +1256,44 @@ const TOOLS = [
       openWorldHint: false,
     },
   },
+  {
+    name: "run_command",
+    title: "执行本机命令",
+    description:
+      "在本机执行 PowerShell 命令或 Git 命令，返回退出码、stdout、stderr 与耗时。shell 默认为 'powershell'（可执行任意 PowerShell 语句）；传 'git' 时以无 shell 方式直接调用 git.exe。cwd 默认为主工作区根目录。超时默认 60 秒（最长 300 秒），输出超过 200KB 自动截断。非「完全放行」档位下，每次执行都会在用户输入框上方弹出审批卡片，用户点击放行后才会真正运行。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        command: {
+          type: "string",
+          description: "要执行的命令文本：PowerShell 语句，或 Git 子命令（如 'git status -sb'）。",
+        },
+        shell: {
+          type: "string",
+          enum: ["powershell", "git"],
+          description: "执行通道：'powershell'（省略时默认）或 'git'。",
+        },
+        cwd: {
+          type: "string",
+          description: "工作目录，相对路径以主工作区为基准（省略时默认主工作区根目录）。",
+        },
+        timeout_ms: {
+          type: "integer",
+          description: "超时毫秒数，取值 1000-300000，省略时默认 60000。",
+          minimum: 1000,
+          maximum: 300000,
+        },
+      },
+      required: ["command"],
+    },
+    annotations: {
+      title: "执行本机命令",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
+  },
   // 专供内嵌 MCP App (iframe) 调用的受保护操作工具：
   // 1) visibility: ["app"] 使宿主对大模型完全隐藏该工具；
   // 2) 服务端强制验证 256-bit UI_CAPABILITY_SECRET（仅存在于 ui:// 资源中，LLM 无法读取），双重防伪造！
@@ -1198,6 +1380,16 @@ function executeMcpTool(name, rawArgs = {}) {
                 permissionModeLabel: PERMISSION_MODES[currentPermissionMode].label,
                 trustedDirectories: Array.from(trustedDirs.values()).map((d) => d.path),
                 maxFileBytes: CONFIG.maxFileBytes,
+                runCommand: {
+                  enabled: true,
+                  shells: ["powershell", "git"],
+                  approvalPolicy:
+                    currentPermissionMode === "full_access"
+                      ? "完全放行档位自动执行"
+                      : "每次执行需在悬浮审批卡点击放行（单次放行 5 分钟内有效）",
+                  defaultTimeoutMs: RUN_COMMAND_DEFAULT_TIMEOUT_MS,
+                  maxOutputBytes: RUN_COMMAND_MAX_OUTPUT_BYTES,
+                },
                 autoBackupBeforeEdit: true,
                 trashProtectionOnDelete: true,
                 panelHint: "如需切换三档权限或处理跨区审批，请调用 open_permission_panel",
@@ -1646,6 +1838,114 @@ function executeMcpTool(name, rawArgs = {}) {
           },
         ],
         isError: false,
+      };
+    }
+
+    case "run_command": {
+      assertAllowedKeys(args, ["command", "shell", "cwd", "timeout_ms"]);
+      const command = String(args.command ?? "").trim();
+      if (!command) throw new Error("command 不能为空");
+      if (command.includes("\u0000")) throw new Error("command 包含非法控制字符");
+      if (command.length > RUN_COMMAND_MAX_COMMAND_CHARS) {
+        throw new Error(
+          `command 过长（${command.length} 字符，上限 ${RUN_COMMAND_MAX_COMMAND_CHARS}），请拆分为多次调用或写成脚本文件`
+        );
+      }
+
+      const shell = String(args.shell || "powershell").toLowerCase();
+      if (shell !== "powershell" && shell !== "git") {
+        throw new Error(`不支持的 shell: ${String(args.shell)}（仅支持 powershell / git）`);
+      }
+
+      const cwdInput = String(args.cwd || ".").trim() || ".";
+      const cwdAbs = path.isAbsolute(cwdInput)
+        ? path.resolve(cwdInput)
+        : path.resolve(WORKSPACE_REAL, cwdInput);
+      if (!fs.existsSync(cwdAbs) || !fs.statSync(cwdAbs).isDirectory()) {
+        throw new Error(`工作目录不存在: ${cwdInput}`);
+      }
+
+      let timeoutMs = RUN_COMMAND_DEFAULT_TIMEOUT_MS;
+      if (args.timeout_ms !== undefined) {
+        const parsed = Math.trunc(Number(args.timeout_ms));
+        if (!Number.isFinite(parsed) || parsed < 1000 || parsed > RUN_COMMAND_MAX_TIMEOUT_MS) {
+          throw new Error(`timeout_ms 需在 1000-${RUN_COMMAND_MAX_TIMEOUT_MS} 之间`);
+        }
+        timeoutMs = parsed;
+      }
+
+      assertCommandNotSelfDestructive(command, cwdAbs);
+
+      // 命令不挂在任何文件路径上，用 sha256 派生键做“单次通行证”匹配，避免把命令文本当路径解析
+      const commandKey = path
+        .resolve(
+          WORKSPACE_REAL,
+          `.run-command-${crypto
+            .createHash("sha256")
+            .update(`${shell}\u0000${path.resolve(cwdAbs).toLowerCase()}\u0000${command}`)
+            .digest("hex")
+            .slice(0, 24)}`
+        )
+        .toLowerCase();
+
+      if (currentPermissionMode !== "full_access" && !consumeMatchingGrant(commandKey, true)) {
+        const approval = createOrReuseApproval({
+          toolName: "run_command",
+          isWrite: true,
+          kind: "run_command",
+          targetPath: command,
+          normKey: commandKey,
+          reason: `当前档位为「${PERMISSION_MODES[currentPermissionMode].label}」，执行本机命令需要人工确认（单次放行 5 分钟内有效）`,
+          summary: `${shell} · cwd: ${formatDisplayPath(cwdAbs)}`,
+        });
+        throw new ApprovalRequiredError(approval);
+      }
+
+      const result = executeShellCommand({ command, shell, cwdAbs, timeoutMs });
+      const out = trimCommandOutput(result.stdout);
+      const errOut = trimCommandOutput(result.stderr);
+
+      pushAuditLog({
+        type: "command_executed",
+        tool: "run_command",
+        shell,
+        command: command.slice(0, 200),
+        cwd: formatDisplayPath(cwdAbs),
+        exitCode: result.exitCode,
+        timedOut: result.timedOut,
+      });
+      console.log(
+        `[命令执行] shell=${shell} exit=${result.exitCode} cwd=${cwdAbs} :: ${command.slice(0, 200)}`
+      );
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(
+              {
+                shell,
+                command,
+                cwd: formatDisplayPath(cwdAbs),
+                exitCode: result.exitCode,
+                success: result.exitCode === 0 && !result.timedOut,
+                timedOut: result.timedOut,
+                durationMs: result.durationMs,
+                stdoutTruncated: out.truncated || result.overflowed,
+                stdout: out.text,
+                stderr: errOut.text,
+                hint: result.timedOut
+                  ? `命令超时（${timeoutMs}ms）已被终止，可调大 timeout_ms 或改写成更小的步骤`
+                  : result.exitCode === 0
+                    ? ""
+                    : "命令返回非 0 退出码，请结合 stderr 判断原因",
+              },
+              null,
+              2
+            ),
+          },
+        ],
+        isError: result.exitCode !== 0 || result.timedOut,
       };
     }
 

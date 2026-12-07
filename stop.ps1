@@ -8,9 +8,9 @@ $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Port = 8787
 $AdminPort = 8788
 $ConfigPath = Join-Path $ScriptDir "config.json"
-if (Test-Path $ConfigPath) {
+if ([System.IO.File]::Exists($ConfigPath)) {
   try {
-    $cfg = Get-Content $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $cfg = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
     if ($cfg.port) { $Port = [int]$cfg.port }
     if ($cfg.adminPort) { $AdminPort = [int]$cfg.adminPort }
   } catch {}
@@ -79,8 +79,8 @@ if ($ElevationBlocked) {
 if ($RemoveAutostart) {
   $StartupFolder = [Environment]::GetFolderPath("Startup")
   $StartupVbs = Join-Path $StartupFolder "LocalFS-MCP-Autostart.vbs"
-  if (Test-Path $StartupVbs) {
-    Remove-Item -Path $StartupVbs -Force
+  if ([System.IO.File]::Exists($StartupVbs)) {
+    [System.IO.File]::Delete($StartupVbs)
     Write-Host "  [√] 已移除开机自动启动项。" -ForegroundColor Green
   }
 }
