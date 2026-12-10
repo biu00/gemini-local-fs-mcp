@@ -35,13 +35,15 @@
 - **完整 OAuth 2.1 安全握手**：内置 RFC 9728（受保护资源发现）、RFC 8414（授权服务器发现）、RFC 7591（动态客户端注册 + Google 官方回调域名白名单）、PKCE S256 强制校验、Refresh Token 轮换与 **一次性 6 位 PIN 授权（用后即焚 + 防爆破锁定）**。
 - **Tailscale Funnel 永久固定域名**：免费自动分配 `https://<你的设备>.<tailnet>.ts.net/mcp` 固定 HTTPS 入口，在 Gemini 中绑定一次即可长期复用，配合本地 **AES-256-GCM 加密持久化**，重启电脑无需重复绑定。
 - **Gemini 常驻药丸工作台 + 三档权限审批**（[overlay.ps1](./overlay.ps1)）：
-  - ✨ **常驻玻璃药丸（免终端操作）**：仅在 Gemini 窗口处于前台时自动贴附输入框右上方（切去其它应用自动隐身、零系统托盘），轻点展开即可**热切换工作区目录**、**一键撤销文件修改**、打开管理台或后台重启；
+  - ✨ **常驻玻璃药丸（免终端操作）**：仅在 Gemini 窗口处于前台时自动贴附输入框右上方（支持跨多屏自动跟随、拖放调整位置与右键复位），实时显示连接状态、工作脉冲与 4 秒心跳计数；轻点展开即可**热切换工作区目录**、**预览文件 Diff 改动**、**一键撤销文件修改**、打开管理台或后台静默重启；
   - 🔒 **只读模式 (`read_only`)**：仅允许读取主工作区，任何写入或越界操作均需人工审批；
   - ⚖️ **自主处理 (`auto_workspace`，默认)**：主工作区内自由读写，访问工作区外路径或执行命令时自动弹出审批卡片（支持单次放行 / 信任该目录 / 拒绝）；
   - 🔓 **完全放行 (`full_access`)**：常规路径与命令免批执行，但仍保留系统硬禁区防护。
-- **自动快照回滚 & 持久化项目记忆**：
-  - 每次 `write_file` / `edit_file` / `delete_file` 均自动记录快照，支持在药丸面板或通过 `undo_file_change` 一键撤销；
+- **自动快照回滚、改动 Diff 预览 & 持久化项目记忆**：
+  - 每次 `write_file` / `edit_file` / `delete_file` 均自动记录快照，支持在工作台点击 **`📝 预览`**（或在本机管理台）查看彩色行级 Diff 差异，并一键或定向撤销；
   - 内置 `read_memory` / `save_memory`（跨项目 `.data/memory.md` 与项目内 `.gemini-memory.md`），新开对话也能瞬间衔接上下文。
+- **长任务异步响应与 SSE 进度心跳**：
+  - `run_command` 异步执行不阻塞服务与悬浮窗通信；长耗时工具调用或等待审批时自动升级 Streamable HTTP SSE 流，定期推送 `notifications/progress` / `notifications/message` 与保活心跳；
 - **多道防误删 / 防逃逸安全锁**：
   - 强制隔离系统敏感目录（`C:\Windows`、`.ssh`、`.aws`、浏览器配置目录、本服务自身目录等）；
   - 修改/覆写文件前自动备份到 `.data/backups/`；
@@ -167,13 +169,15 @@ powershell -ExecutionPolicy Bypass -File .\start.ps1
 - **Full OAuth 2.1 Security Stack**: Implements RFC 9728 (Protected Resource Metadata), RFC 8414 (Authorization Server Metadata), RFC 7591 (Dynamic Client Registration with Google callback allowlist), mandatory PKCE S256, Refresh Token Rotation, and a **one-time 6-digit PIN consent gate** (auto-burned after single use + brute-force lockout).
 - **Permanent HTTPS via Tailscale Funnel**: Uses your free Tailscale Funnel domain (`https://<device>.<tailnet>.ts.net/mcp`) with **AES-256-GCM encrypted token persistence**, so you only bind once in Gemini and stay connected across reboots.
 - **Gemini Floating Dock Pill + 3-Tier Permission Overlay** ([overlay.ps1](./overlay.ps1)):
-  - ✨ **Auto-Docking Pill (Zero Terminal, Zero System Tray)**: Appears automatically near the Gemini input box only when Gemini is in the foreground (auto-hides when switching apps). Click to expand for **hot workspace switching**, **one-click file undo**, admin console, or silent restart.
+  - ✨ **Auto-Docking Pill (Zero Terminal, Zero System Tray)**: Appears automatically near the Gemini input box only when Gemini is in the foreground (supports multi-monitor tracking, drag-offset following, and right-click reset), with live connection dot, spinner, and 4s heartbeat feedback. Click to expand for **hot workspace switching**, **file diff preview**, **one-click undo**, admin console, or silent restart.
   - 🔒 **Read-Only (`read_only`)**: Read-only inside workspace; writes or external paths require approval.
   - ⚖️ **Auto Workspace (`auto_workspace`, default)**: Autonomous read/write inside workspace; out-of-workspace paths and commands trigger an interactive approval card (Allow Once / Trust Directory / Deny).
   - 🔓 **Full Access (`full_access`)**: Streamlined access with hard-blocked system/credential directories always protected.
-- **Snapshot Undo & Persistent Memory**:
-  - Every `write_file`, `edit_file`, and `delete_file` records an automatic snapshot undoable via the overlay or `undo_file_change`.
+- **Snapshot Diff Preview, Undo & Persistent Memory**:
+  - Every `write_file`, `edit_file`, and `delete_file` records an automatic snapshot; inspect line-level diffs directly via **`📝 预览`** in the workbench (or in the local admin console) and revert any change via the overlay or `undo_file_change`.
   - Built-in `read_memory` / `save_memory` (`.data/memory.md` + workspace `.gemini-memory.md`) keeps context across new Gemini chats.
+- **Non-Blocking Execution & SSE Progress Heartbeats**:
+  - `run_command` runs asynchronously without blocking the server or overlay; long-running tool calls and approval waits automatically upgrade `POST /mcp` to an SSE stream emitting `notifications/progress`, `notifications/message`, and keepalive heartbeats.
 - **Built-in Safety Nets**:
   - Hard-blocks sensitive paths (`C:\Windows`, `.ssh`, `.aws`, browser profiles, and this server's own directory to prevent self-modification).
   - Auto-backups to `.data/backups/` before overwriting or editing files.

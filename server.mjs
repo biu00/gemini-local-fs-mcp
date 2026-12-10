@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -311,6 +311,285 @@ function undoSnapshotEntry(snapshotId = "") {
   return entry;
 }
 
+function readDiffTextSafe(filePath, maxBytes = 512 * 1024) {
+  if (!filePath || !fs.existsSync(filePath)) {
+    return { ok: false, missing: true, text: "", reason: "文件或备份不存在" };
+  }
+  const st = fs.lstatSync(filePath);
+  if (!st.isFile()) {
+    return { ok: false, missing: false, text: "", reason: "目标不是普通文件" };
+  }
+  if (st.size > maxBytes) {
+    return {
+      ok: false,
+      missing: false,
+      text: "",
+      reason: `文件体积 (${(st.size / 1024).toFixed(1)}KB) 超过预览上限 (${Math.round(maxBytes / 1024)}KB)`,
+    };
+  }
+  const buf = fs.readFileSync(filePath);
+  if (buf.includes(0)) {
+    return { ok: false, missing: false, text: "", reason: "二进制文件不支持文本差异预览" };
+  }
+  return { ok: true, missing: false, text: buf.toString("utf8") };
+}
+
+function computeCompactDiff(beforeText, afterText, contextLines = 2, maxOutputLines = 160) {
+  const oldLines = beforeText === "" ? [] : beforeText.split(/\r?\n/);
+  const newLines = afterText === "" ? [] : afterText.split(/\r?\n/);
+
+  let prefix = 0;
+  while (prefix < oldLines.length && prefix < newLines.length && oldLines[prefix] === newLines[prefix]) {
+    prefix += 1;
+  }
+
+  let suffix = 0;
+  while (
+    suffix < oldLines.length - prefix &&
+    suffix < newLines.length - prefix &&
+    oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]
+  ) {
+    suffix += 1;
+  }
+
+  const oldMid = oldLines.slice(prefix, oldLines.length - suffix);
+  const newMid = newLines.slice(prefix, newLines.length - suffix);
+
+  if (oldMid.length === 0 && newMid.length === 0) {
+    return { addedLines: 0, removedLines: 0, truncated: false, lines: [] };
+  }
+
+  const rawOps = [];
+  let addedLines = 0;
+  let removedLines = 0;
+
+  if (oldMid.length * newMid.length <= 160_000) {
+    const m = oldMid.length;
+    const n = newMid.length;
+    const stride = n + 1;
+    const dp = new Int32Array((m + 1) * stride);
+    for (let i = m - 1; i >= 0; i--) {
+      const row = i * stride;
+      const nextRow = (i + 1) * stride;
+      for (let j = n - 1; j >= 0; j--) {
+        if (oldMid[i] === newMid[j]) {
+          dp[row + j] = dp[nextRow + j + 1] + 1;
+        } else {
+          const a = dp[nextRow + j];
+          const b = dp[row + j + 1];
+          dp[row + j] = a >= b ? a : b;
+        }
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (oldMid[i] === newMid[j]) {
+        rawOps.push({ type: "ctx", oldNo: prefix + i + 1, newNo: prefix + j + 1, text: oldMid[i] });
+        i += 1;
+        j += 1;
+      } else if (dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)]) {
+        rawOps.push({ type: "del", oldNo: prefix + i + 1, newNo: null, text: oldMid[i] });
+        removedLines += 1;
+        i += 1;
+      } else {
+        rawOps.push({ type: "add", oldNo: null, newNo: prefix + j + 1, text: newMid[j] });
+        addedLines += 1;
+        j += 1;
+      }
+    }
+    while (i < m) {
+      rawOps.push({ type: "del", oldNo: prefix + i + 1, newNo: null, text: oldMid[i] });
+      removedLines += 1;
+      i += 1;
+    }
+    while (j < n) {
+      rawOps.push({ type: "add", oldNo: null, newNo: prefix + j + 1, text: newMid[j] });
+      addedLines += 1;
+      j += 1;
+    }
+  } else {
+    removedLines = oldMid.length;
+    addedLines = newMid.length;
+    const halfCap = Math.floor(maxOutputLines / 2);
+    for (let i = 0; i < Math.min(oldMid.length, halfCap); i++) {
+      rawOps.push({ type: "del", oldNo: prefix + i + 1, newNo: null, text: oldMid[i] });
+    }
+    for (let j = 0; j < Math.min(newMid.length, halfCap); j++) {
+      rawOps.push({ type: "add", oldNo: null, newNo: prefix + j + 1, text: newMid[j] });
+    }
+  }
+
+  // 把首尾上下文补齐一小段，并折叠中间未改变的行，只输出变更附近 hunk
+  const preCtxStart = Math.max(0, prefix - contextLines);
+  const fullOps = [];
+  for (let k = preCtxStart; k < prefix; k++) {
+    fullOps.push({ type: "ctx", oldNo: k + 1, newNo: k + 1, text: oldLines[k] });
+  }
+  fullOps.push(...rawOps);
+  const sufStartOld = oldLines.length - suffix;
+  const sufStartNew = newLines.length - suffix;
+  for (let k = 0; k < Math.min(suffix, contextLines); k++) {
+    fullOps.push({ type: "ctx", oldNo: sufStartOld + k + 1, newNo: sufStartNew + k + 1, text: oldLines[sufStartOld + k] });
+  }
+
+  const keep = new Uint8Array(fullOps.length);
+  for (let idx = 0; idx < fullOps.length; idx++) {
+    if (fullOps[idx].type !== "ctx") {
+      const from = Math.max(0, idx - contextLines);
+      const to = Math.min(fullOps.length - 1, idx + contextLines);
+      for (let p = from; p <= to; p++) keep[p] = 1;
+    }
+  }
+
+  const lines = [];
+  let truncated = false;
+  let inHunk = false;
+  let prevLastOld = 0;
+  let prevLastNew = 0;
+
+  for (let idx = 0; idx < fullOps.length; idx++) {
+    if (!keep[idx]) {
+      inHunk = false;
+      continue;
+    }
+    const op = fullOps[idx];
+    if (!inHunk) {
+      let endIdx = idx;
+      while (endIdx + 1 < fullOps.length && keep[endIdx + 1]) endIdx += 1;
+      let oStart = null;
+      let nStart = null;
+      let oCount = 0;
+      let nCount = 0;
+      for (let p = idx; p <= endIdx; p++) {
+        const item = fullOps[p];
+        if (item.oldNo !== null) {
+          if (oStart === null) oStart = item.oldNo;
+          oCount += 1;
+        }
+        if (item.newNo !== null) {
+          if (nStart === null) nStart = item.newNo;
+          nCount += 1;
+        }
+      }
+      const hdrOld = oStart ?? prevLastOld + 1;
+      const hdrNew = nStart ?? prevLastNew + 1;
+      if (lines.length < maxOutputLines) {
+        lines.push({
+          type: "hunk",
+          oldNo: null,
+          newNo: null,
+          text: `@@ -${hdrOld},${oCount} +${hdrNew},${nCount} @@`,
+        });
+      } else {
+        truncated = true;
+        break;
+      }
+      inHunk = true;
+    }
+    if (op.oldNo !== null) prevLastOld = op.oldNo;
+    if (op.newNo !== null) prevLastNew = op.newNo;
+    if (lines.length < maxOutputLines) {
+      lines.push(op);
+    } else {
+      truncated = true;
+      break;
+    }
+  }
+
+  if (oldMid.length * newMid.length > 160_000) truncated = true;
+  return { addedLines, removedLines, truncated, lines };
+}
+
+function getSnapshotDiffPreview(snapshotId = "") {
+  const entry = snapshotId
+    ? recentSnapshots.find((s) => s.id === snapshotId)
+    : recentSnapshots.find((s) => !s.reverted) || recentSnapshots[0];
+
+  if (!entry) {
+    return { empty: true, message: "当前没有可预览的文件修改记录" };
+  }
+
+  let beforeText = "";
+  let afterText = "";
+  let note = "";
+
+  if (entry.tool === "delete_file") {
+    const trashRead = readDiffTextSafe(entry.trashPath);
+    if (trashRead.ok) {
+      beforeText = trashRead.text;
+    } else {
+      note = `无法读取回收站原文件：${trashRead.reason}`;
+    }
+    if (entry.reverted && fs.existsSync(entry.targetPath)) {
+      const curRead = readDiffTextSafe(entry.targetPath);
+      if (curRead.ok) afterText = curRead.text;
+      note = "该删除操作已撤销恢复";
+    }
+  } else {
+    if (entry.existedBefore) {
+      const bakRead = readDiffTextSafe(entry.backupPath);
+      if (bakRead.ok) {
+        beforeText = bakRead.text;
+      } else {
+        note = `无法读取修改前备份：${bakRead.reason}`;
+      }
+    }
+
+    // 若同一文件后续还有更新的未撤销快照，取紧邻下一次修改前的备份作为本次修改后的精确状态
+    const entryIdx = recentSnapshots.indexOf(entry);
+    let nextNewerBackup = "";
+    for (let i = entryIdx - 1; i >= 0; i--) {
+      const newer = recentSnapshots[i];
+      if (!newer.reverted && newer.targetPath === entry.targetPath && newer.backupPath && fs.existsSync(newer.backupPath)) {
+        nextNewerBackup = newer.backupPath;
+      }
+    }
+
+    const afterPath = nextNewerBackup || entry.targetPath;
+    if (fs.existsSync(afterPath)) {
+      const afterRead = readDiffTextSafe(afterPath);
+      if (afterRead.ok) {
+        afterText = afterRead.text;
+      } else {
+        note = note ? `${note}；${afterRead.reason}` : afterRead.reason;
+      }
+    } else if (!entry.reverted) {
+      note = note ? `${note}；目标文件当前已不存在` : "目标文件当前已不存在";
+    }
+    if (entry.reverted && !note) {
+      note = "该条修改已被撤销";
+    }
+  }
+
+  const diff = computeCompactDiff(beforeText, afterText, 2, 160);
+  let summaryText = "";
+  if (entry.tool === "delete_file") {
+    summaryText = `移入回收站 (-${diff.removedLines} 行)`;
+  } else if (!entry.existedBefore) {
+    summaryText = `新建文件 (+${diff.addedLines} 行)`;
+  } else {
+    summaryText = `${entry.tool === "edit_file" ? "局部编辑" : "覆盖写入"} (+${diff.addedLines} / -${diff.removedLines} 行)`;
+  }
+
+  return {
+    empty: false,
+    id: entry.id,
+    time: entry.time,
+    tool: entry.tool,
+    displayPath: entry.displayPath,
+    targetPath: entry.targetPath,
+    existedBefore: Boolean(entry.existedBefore),
+    reverted: Boolean(entry.reverted),
+    addedLines: diff.addedLines,
+    removedLines: diff.removedLines,
+    truncated: diff.truncated,
+    summaryText,
+    note,
+    lines: diff.lines,
+  };
+}
+
 function switchWorkspaceDir(rawDir) {
   const input = String(rawDir || "").trim();
   if (!input) throw new Error("工作区路径不能为空");
@@ -406,6 +685,152 @@ let lastOverlayPollAt = 0;
 const overlayPollWaiters = new Set();
 // 挂起等待用户在输入框上方点击放行的工具调用队列: approvalId -> Set<{ resolve }>
 const approvalWaiters = new Map();
+
+// 实时连接与长任务心跳状态追踪 (用于反馈“正在连接/正在工作/已断连”)
+const SERVER_STARTED_AT = Date.now();
+const PROGRESS_REPORT_INTERVAL_MS = 4_000;
+const SSE_UPGRADE_DELAY_MS = 900;
+let lastHttpRequestAt = 0;
+let lastMcpRequestAt = 0;
+let lastHandshakeAt = 0;
+let lastClientName = "";
+let lastProtocolVersion = "";
+let totalToolCalls = 0;
+let lastToolInfo = null;
+const activeTasks = new Map();
+let progressTicker = null;
+
+function buildToolTitleMap() {
+  return {
+    open_permission_panel: "打开权限面板",
+    get_workspace_info: "查看工作区信息",
+    list_directory: "列出目录",
+    read_file: "读取文件",
+    write_file: "写入文件",
+    edit_file: "局部编辑文件",
+    delete_file: "安全删除文件",
+    search_files: "搜索文件",
+    run_command: "执行本机命令",
+    get_directory_tree: "获取目录树",
+    list_snapshots: "查看快照",
+    undo_file_change: "撤销修改",
+    read_memory: "读取记忆",
+    save_memory: "保存记忆",
+  };
+}
+const TOOL_TITLE_MAP = buildToolTitleMap();
+
+function formatTaskProgressMessage(task, elapsedSec) {
+  const label = task.title || task.toolName;
+  const targetPart = task.target ? ` · ${task.target}` : "";
+  const bytesPart = task.outputBytes > 0 ? ` · 输出 ${(task.outputBytes / 1024).toFixed(1)}KB` : "";
+  return `[工作中] ${label}（${task.stage}，已持续 ${elapsedSec}s${bytesPart}${targetPart}）`;
+}
+
+function ensureProgressTicker() {
+  if (progressTicker || activeTasks.size === 0) return;
+  progressTicker = setInterval(() => {
+    if (activeTasks.size === 0) {
+      clearInterval(progressTicker);
+      progressTicker = null;
+      return;
+    }
+    const now = Date.now();
+    for (const task of activeTasks.values()) {
+      task.reportCount += 1;
+      task.lastReportAt = now;
+      const elapsedSec = Math.max(1, Math.round((now - task.startedAt) / 1000));
+      const msg = formatTaskProgressMessage(task, elapsedSec);
+      console.log(`${msg} [心跳 #${task.reportCount}]`);
+      if (typeof task.onProgress === "function") {
+        try {
+          task.onProgress({ task, elapsedSec, message: msg });
+        } catch {}
+      }
+    }
+    notifyOverlay("progress");
+  }, PROGRESS_REPORT_INTERVAL_MS);
+  if (typeof progressTicker.unref === "function") progressTicker.unref();
+}
+
+function beginActiveTask({ toolName, target = "", stage = "正在执行", onProgress = null }) {
+  const id = `TSK-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
+  const now = Date.now();
+  const task = {
+    id,
+    toolName,
+    title: TOOL_TITLE_MAP[toolName] || toolName,
+    target: String(target || "").slice(0, 140),
+    stage,
+    startedAt: now,
+    lastReportAt: now,
+    reportCount: 0,
+    outputBytes: 0,
+    onProgress,
+  };
+  activeTasks.set(id, task);
+  ensureProgressTicker();
+  notifyOverlay("activity");
+  return task;
+}
+
+function updateActiveTask(taskId, patch = {}) {
+  const task = activeTasks.get(taskId);
+  if (!task) return null;
+  Object.assign(task, patch);
+  notifyOverlay("activity");
+  return task;
+}
+
+function endActiveTask(taskId, outcome = {}) {
+  const task = activeTasks.get(taskId);
+  if (!task) return;
+  activeTasks.delete(taskId);
+  if (activeTasks.size === 0 && progressTicker) {
+    clearInterval(progressTicker);
+    progressTicker = null;
+  }
+  const finishedAt = Date.now();
+  lastToolInfo = {
+    name: task.toolName,
+    title: task.title,
+    target: task.target,
+    status: outcome.status || "ok",
+    error: outcome.error ? String(outcome.error).slice(0, 160) : "",
+    startedAt: task.startedAt,
+    finishedAt,
+    durationMs: Math.max(0, finishedAt - task.startedAt),
+  };
+  notifyOverlay("activity");
+}
+
+function getRuntimeTelemetrySnapshot() {
+  const now = Date.now();
+  return {
+    serverStartedAt: SERVER_STARTED_AT,
+    now,
+    uptimeSec: Math.max(0, Math.floor((now - SERVER_STARTED_AT) / 1000)),
+    lastHttpRequestAt,
+    lastMcpRequestAt,
+    lastHandshakeAt,
+    lastClientName,
+    lastProtocolVersion,
+    totalToolCalls,
+    activeTasks: Array.from(activeTasks.values()).map((t) => ({
+      id: t.id,
+      toolName: t.toolName,
+      title: t.title,
+      target: t.target,
+      stage: t.stage,
+      startedAt: t.startedAt,
+      elapsedSec: Math.max(0, Math.floor((now - t.startedAt) / 1000)),
+      reportCount: t.reportCount,
+      lastReportAt: t.lastReportAt,
+      outputBytes: t.outputBytes || 0,
+    })),
+    lastTool: lastToolInfo,
+  };
+}
 
 function isOverlayDaemonOnline() {
   return overlayPollWaiters.size > 0 || Date.now() - lastOverlayPollAt < 20_000;
@@ -850,14 +1275,27 @@ function getPanelSnapshot(focusApprovalId = "", includeLocalSecretInfo = false) 
     pendingApprovals: pendingList,
     focusApprovalId: focusApprovalId || (pendingList[0]?.id ?? ""),
     undoableCount: recentSnapshots.filter((s) => !s.reverted).length,
-    recentSnapshots: recentSnapshots.slice(0, 10).map((s) => ({
+    latestUndoable: (() => {
+      const latest = recentSnapshots.find((s) => !s.reverted);
+      return latest
+        ? {
+            id: latest.id,
+            time: latest.time,
+            tool: latest.tool,
+            displayPath: latest.displayPath,
+          }
+        : null;
+    })(),
+    recentSnapshots: recentSnapshots.slice(0, 15).map((s) => ({
       id: s.id,
       time: s.time,
       tool: s.tool,
       displayPath: s.displayPath,
-      reverted: s.reverted,
+      existedBefore: Boolean(s.existedBefore),
+      reverted: Boolean(s.reverted),
     })),
     recentLogs: auditLogs.slice(0, 12),
+    runtime: getRuntimeTelemetrySnapshot(),
     ...(includeLocalSecretInfo
       ? {
           localAuthInfo: {
@@ -1098,7 +1536,7 @@ function trimCommandOutput(text) {
   };
 }
 
-function executeShellCommand({ command, shell, cwdAbs, timeoutMs }) {
+function executeShellCommand({ command, shell, cwdAbs, timeoutMs, onOutputChunk = null }) {
   const startedAt = Date.now();
   let file;
   let argv;
@@ -1119,53 +1557,122 @@ function executeShellCommand({ command, shell, cwdAbs, timeoutMs }) {
     ];
   }
 
-  let stdout = "";
-  let stderr = "";
-  let exitCode = 0;
-  let timedOut = false;
-  let overflowed = false;
+  return new Promise((resolve) => {
+    let stdout = "";
+    let stderr = "";
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let timedOut = false;
+    let overflowed = false;
+    let settled = false;
+    let killTimer = null;
 
-  try {
-    stdout = execFileSync(file, argv, {
-      cwd: cwdAbs,
-      timeout: timeoutMs,
-      maxBuffer: RUN_COMMAND_MAX_OUTPUT_BYTES,
-      windowsHide: true,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-  } catch (err) {
-    stdout = err?.stdout ? String(err.stdout) : "";
-    stderr = err?.stderr ? String(err.stderr) : "";
-    exitCode = typeof err?.status === "number" ? err.status : 1;
-    timedOut = err?.code === "ETIMEDOUT" || /timed? ?out/i.test(String(err?.message || ""));
-    overflowed = err?.code === "ENOBUFS";
-    if (overflowed) {
-      // 只是输出超过读取上限，命令本身未必失败，不应报成非 0 退出码
-      exitCode = 0;
-      if (!stderr) {
-        stderr = `输出超过 ${RUN_COMMAND_MAX_OUTPUT_BYTES} bytes 读取上限，已截断处理`;
+    let child;
+    try {
+      child = spawn(file, argv, {
+        cwd: cwdAbs,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (err) {
+      resolve({
+        file,
+        stdout: "",
+        stderr:
+          err?.code === "ENOENT"
+            ? shell === "git"
+              ? "未找到 git.exe：请确认已安装 Git 并已加入 PATH（可用 shell='powershell' 执行 'git --version' 进一步排查）"
+              : "未找到 powershell.exe：请确认当前系统可用 Windows PowerShell"
+            : String(err?.message || err),
+        exitCode: 1,
+        timedOut: false,
+        overflowed: false,
+        durationMs: Date.now() - startedAt,
+      });
+      return;
+    }
+
+    const finish = (code, err = null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutTimer);
+      if (killTimer) clearTimeout(killTimer);
+
+      let exitCode = typeof code === "number" ? code : 1;
+      if (overflowed) {
+        exitCode = 0;
+        if (!stderr) {
+          stderr = `输出超过 ${RUN_COMMAND_MAX_OUTPUT_BYTES} bytes 读取上限，已截断处理`;
+        }
       }
-    }
-    if (err?.code === "ENOENT") {
-      stderr =
-        shell === "git"
-          ? "未找到 git.exe：请确认已安装 Git 并已加入 PATH（可用 shell='powershell' 执行 'git --version' 进一步排查）"
-          : "未找到 powershell.exe：请确认当前系统可用 Windows PowerShell";
-    } else if (!stderr && !timedOut && !overflowed && err?.message) {
-      stderr = String(err.message);
-    }
-  }
+      if (err?.code === "ENOENT") {
+        stderr =
+          shell === "git"
+            ? "未找到 git.exe：请确认已安装 Git 并已加入 PATH（可用 shell='powershell' 执行 'git --version' 进一步排查）"
+            : "未找到 powershell.exe：请确认当前系统可用 Windows PowerShell";
+      } else if (err && !stderr && !timedOut && !overflowed && err?.message) {
+        stderr = String(err.message);
+      }
 
-  return {
-    file,
-    stdout,
-    stderr,
-    exitCode: timedOut ? 124 : exitCode,
-    timedOut,
-    overflowed,
-    durationMs: Date.now() - startedAt,
-  };
+      resolve({
+        file,
+        stdout,
+        stderr,
+        exitCode: timedOut ? 124 : exitCode,
+        timedOut,
+        overflowed,
+        durationMs: Date.now() - startedAt,
+      });
+    };
+
+    const timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill();
+      } catch {}
+      killTimer = setTimeout(() => {
+        try {
+          if (child.pid) {
+            spawn("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], {
+              windowsHide: true,
+              stdio: "ignore",
+            });
+          }
+        } catch {}
+      }, 1000);
+      if (typeof killTimer.unref === "function") killTimer.unref();
+    }, timeoutMs);
+    if (typeof timeoutTimer.unref === "function") timeoutTimer.unref();
+
+    const appendChunk = (chunk, isErr) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+      const currentBytes = isErr ? stderrBytes : stdoutBytes;
+      if (currentBytes >= RUN_COMMAND_MAX_OUTPUT_BYTES) {
+        overflowed = true;
+        return;
+      }
+      const remaining = RUN_COMMAND_MAX_OUTPUT_BYTES - currentBytes;
+      const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+      if (buf.length > remaining) overflowed = true;
+      if (isErr) {
+        stderrBytes += slice.length;
+        stderr += slice.toString("utf8");
+      } else {
+        stdoutBytes += slice.length;
+        stdout += slice.toString("utf8");
+      }
+      if (typeof onOutputChunk === "function") {
+        try {
+          onOutputChunk(stdoutBytes + stderrBytes);
+        } catch {}
+      }
+    };
+
+    child.stdout?.on("data", (chunk) => appendChunk(chunk, false));
+    child.stderr?.on("data", (chunk) => appendChunk(chunk, true));
+    child.on("error", (err) => finish(1, err));
+    child.on("close", (code) => finish(code));
+  });
 }
 
 // ============================================================
@@ -1598,7 +2105,7 @@ const TOOLS = [
   },
 ];
 
-function executeMcpTool(name, rawArgs = {}) {
+async function executeMcpTool(name, rawArgs = {}, toolContext = {}) {
   const args = rawArgs && typeof rawArgs === "object" ? rawArgs : {};
 
   if (name !== "ui_apply_decision") {
@@ -2197,7 +2704,20 @@ function executeMcpTool(name, rawArgs = {}) {
         throw new ApprovalRequiredError(approval);
       }
 
-      const result = executeShellCommand({ command, shell, cwdAbs, timeoutMs });
+      if (typeof toolContext.onStageChange === "function") {
+        toolContext.onStageChange("正在执行命令", `${shell}: ${command.slice(0, 60)}`);
+      }
+      const result = await executeShellCommand({
+        command,
+        shell,
+        cwdAbs,
+        timeoutMs,
+        onOutputChunk: (bytes) => {
+          if (typeof toolContext.onOutputBytes === "function") {
+            toolContext.onOutputBytes(bytes);
+          }
+        },
+      });
       const out = trimCommandOutput(result.stdout);
       const errOut = trimCommandOutput(result.stderr);
 
@@ -2423,7 +2943,7 @@ function executeMcpTool(name, rawArgs = {}) {
         };
       } else {
         if (currentPermissionMode === "read_only") {
-          const approval = createPendingApproval({
+          const approval = createOrReuseApproval({
             toolName: "save_memory",
             targetPath: GLOBAL_MEMORY_PATH,
             normTarget: GLOBAL_MEMORY_PATH.toLowerCase(),
@@ -2623,6 +3143,79 @@ function buildUnifiedControlHtml({ isLocalAdmin = false }) {
       font-size: 11px;
       font-family: Consolas, monospace;
     }
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 9px;
+      border-radius: 999px;
+      background: rgba(148, 163, 184, 0.14);
+      color: var(--muted);
+      border: 1px solid var(--border);
+    }
+    .status-pill.working {
+      background: rgba(59, 130, 246, 0.16);
+      color: #93c5fd;
+      border-color: rgba(59, 130, 246, 0.45);
+    }
+    .status-pill.connected {
+      background: rgba(16, 185, 129, 0.16);
+      color: #6ee7b7;
+      border-color: rgba(16, 185, 129, 0.4);
+    }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: currentColor;
+      display: inline-block;
+    }
+    .status-pill.working .dot {
+      animation: pulseDot 1s ease-in-out infinite;
+    }
+    @keyframes pulseDot {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.35; transform: scale(0.78); }
+    }
+    .task-row {
+      margin-top: 6px;
+      padding: 6px 9px;
+      border-radius: 8px;
+      background: var(--card-alt);
+      border: 1px solid rgba(59, 130, 246, 0.35);
+      font-size: 12px;
+    }
+    .snap-list { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+    .snap-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 8px;
+      border-radius: 8px;
+      background: var(--card-alt);
+      border: 1px solid var(--border);
+      font-size: 12px;
+    }
+    .diff-box {
+      margin-top: 8px;
+      background: #0b0f17;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 0;
+      max-height: 260px;
+      overflow: auto;
+      font-family: Consolas, ui-monospace, monospace;
+      font-size: 11.5px;
+      line-height: 1.45;
+    }
+    .diff-line { padding: 1px 10px; white-space: pre-wrap; word-break: break-all; }
+    .diff-line.hunk { color: #93c5fd; background: rgba(59, 130, 246, 0.12); }
+    .diff-line.add { color: #86efac; background: rgba(16, 185, 129, 0.14); }
+    .diff-line.del { color: #fca5a5; background: rgba(239, 68, 68, 0.14); }
+    .diff-line.ctx { color: #94a3b8; }
   </style>
 </head>
 <body>
@@ -2650,6 +3243,15 @@ function buildUnifiedControlHtml({ isLocalAdmin = false }) {
     <div class="mode-desc" id="modeDesc">正在同步权限状态...</div>
     <div class="toast" id="toast"></div>
 
+    <div class="section" id="liveStatusBox">
+      <div class="sec-title">
+        <span>📡 实时连接与工作状态</span>
+        <span class="status-pill" id="liveStateBadge"><span class="dot"></span><span id="liveStateText">检测中...</span></span>
+      </div>
+      <div class="kv" id="liveSummary">等待同步...</div>
+      <div id="liveTasks"></div>
+    </div>
+
     <div id="pendingBox"></div>
 
     <div class="section">
@@ -2661,12 +3263,14 @@ function buildUnifiedControlHtml({ isLocalAdmin = false }) {
       <div class="chip-list" id="trustedBox"></div>
     </div>
 
+    <div id="snapshotsSection"></div>
     <div id="localPinSection"></div>
   </div>
 
   <script>
     const BOOT = ${bootstrapJson};
     let state = BOOT.initialSnapshot || null;
+    let currentDiffPreview = null;
     let hostCapabilities = {};
     let rpcSeq = 1;
     const pendingRpc = new Map();
@@ -2753,6 +3357,16 @@ function buildUnifiedControlHtml({ isLocalAdmin = false }) {
         .replace(/"/g, "&quot;");
     }
 
+    function formatAge(ts, nowMs) {
+      if (!ts) return "从未通信";
+      const diffSec = Math.max(0, Math.floor(((nowMs || Date.now()) - ts) / 1000));
+      if (diffSec < 3) return "刚刚";
+      if (diffSec < 60) return diffSec + " 秒前";
+      const min = Math.floor(diffSec / 60);
+      if (min < 60) return min + " 分钟前";
+      return Math.floor(min / 60) + " 小时前";
+    }
+
     function render() {
       if (!state) return;
       document.querySelectorAll("#modeTabs .tab").forEach((btn) => {
@@ -2763,6 +3377,49 @@ function buildUnifiedControlHtml({ isLocalAdmin = false }) {
         ? "当前生效：" + curMode.label + " —— " + curMode.desc
         : "";
       document.getElementById("wsPath").textContent = state.workspaceDir || "-";
+
+      const rt = state.runtime || {};
+      const tasks = rt.activeTasks || [];
+      const badge = document.getElementById("liveStateBadge");
+      const badgeText = document.getElementById("liveStateText");
+      const summaryEl = document.getElementById("liveSummary");
+      const tasksEl = document.getElementById("liveTasks");
+      const nowMs = rt.now || Date.now();
+      const recentActive = rt.lastMcpRequestAt && (nowMs - rt.lastMcpRequestAt < 120000);
+
+      if (tasks.length > 0) {
+        badge.className = "status-pill working";
+        badgeText.textContent = "正在工作中 (" + tasks.length + ")";
+      } else if (recentActive) {
+        badge.className = "status-pill connected";
+        badgeText.textContent = "已连接 " + (rt.lastClientName || "Gemini");
+      } else {
+        badge.className = "status-pill";
+        badgeText.textContent = rt.lastMcpRequestAt ? "空闲待命" : "等待首次连接";
+      }
+
+      const lastTool = rt.lastTool;
+      const lastToolDesc = lastTool
+        ? " · 最近完成：" + lastTool.title + " (" + lastTool.durationMs + "ms · " + lastTool.status + ")"
+        : "";
+      summaryEl.textContent =
+        "客户端：" + (rt.lastClientName || "尚无") +
+        " · 上次 MCP 通信：" + formatAge(rt.lastMcpRequestAt, nowMs) +
+        " · 累计调用：" + (rt.totalToolCalls || 0) + " 次" + lastToolDesc;
+
+      if (tasks.length === 0) {
+        tasksEl.innerHTML = "";
+      } else {
+        tasksEl.innerHTML = tasks.map((t) =>
+          '<div class="task-row">' +
+            '<strong>⚡ ' + escapeHtml(t.title || t.toolName) + '</strong>' +
+            ' · ' + escapeHtml(t.stage || "执行中") +
+            ' · 已耗时 <strong>' + escapeHtml(String(t.elapsedSec || 0)) + 's</strong>' +
+            (t.reportCount > 0 ? ' · 心跳 #' + escapeHtml(String(t.reportCount)) : '') +
+            (t.target ? '<div class="kv" style="margin-top:2px;">目标：<code>' + escapeHtml(t.target) + '</code></div>' : '') +
+          '</div>'
+        ).join("");
+      }
 
       const pendingBox = document.getElementById("pendingBox");
       const list = state.pendingApprovals || [];
@@ -2797,6 +3454,38 @@ function buildUnifiedControlHtml({ isLocalAdmin = false }) {
           '<span class="chip">' + escapeHtml(d.path) +
           ' <button class="btn btn-ghost" data-revoke="' + escapeHtml(d.path) + '" type="button">移除</button></span>'
         ).join("");
+      }
+
+      const snapBox = document.getElementById("snapshotsSection");
+      if (BOOT.isLocalAdmin) {
+        const snaps = state.recentSnapshots || [];
+        if (snaps.length === 0) {
+          snapBox.innerHTML =
+            '<div class="section"><div class="sec-title"><span>📝 最近文件改动与预览</span></div><div class="kv">暂无文件修改或删除记录</div></div>';
+        } else {
+          snapBox.innerHTML =
+            '<div class="section">' +
+              '<div class="sec-title"><span>📝 最近文件改动与预览 (' + snaps.length + ')</span></div>' +
+              '<div class="snap-list">' +
+              snaps.map((s) =>
+                '<div class="snap-item">' +
+                  '<div style="min-width:0;flex:1;">' +
+                    '<div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"><code>' + escapeHtml(s.displayPath) + '</code></div>' +
+                    '<div class="kv">' + escapeHtml(s.tool) + ' · ' + escapeHtml(s.id) + (s.reverted ? ' · 已撤销' : '') + '</div>' +
+                  '</div>' +
+                  '<div style="display:flex;gap:6px;flex-shrink:0;">' +
+                    '<button class="btn btn-ghost" data-preview-snap="' + escapeHtml(s.id) + '" type="button">预览改动</button>' +
+                    (s.reverted ? '' : '<button class="btn btn-ghost" data-undo-snap="' + escapeHtml(s.id) + '" type="button">撤销</button>') +
+                  '</div>' +
+                '</div>'
+              ).join("") +
+              '</div>' +
+              '<div id="snapDiffBox"></div>' +
+            '</div>';
+          if (currentDiffPreview) renderDiffBox(currentDiffPreview);
+        }
+      } else {
+        snapBox.innerHTML = "";
       }
 
       const localPinBox = document.getElementById("localPinSection");
@@ -2867,6 +3556,51 @@ function buildUnifiedControlHtml({ isLocalAdmin = false }) {
       }
     });
 
+    function renderDiffBox(p) {
+      const diffEl = document.getElementById("snapDiffBox");
+      if (!diffEl) return;
+      if (!p || p.empty) {
+        diffEl.innerHTML = '<div class="kv" style="margin-top:8px;">' + escapeHtml((p && p.message) || "无可预览内容") + '</div>';
+        return;
+      }
+      const rows = (p.lines || []).map((ln) => {
+        const prefix = ln.type === "add" ? "+ " : (ln.type === "del" ? "- " : (ln.type === "ctx" ? "  " : ""));
+        return '<div class="diff-line ' + escapeHtml(ln.type) + '">' + escapeHtml(prefix + ln.text) + '</div>';
+      }).join("");
+      diffEl.innerHTML =
+        '<div style="margin-top:8px;" class="kv"><strong>' + escapeHtml(p.displayPath) + '</strong> · ' +
+        escapeHtml(p.summaryText || "") + (p.note ? ' · ' + escapeHtml(p.note) : '') + '</div>' +
+        '<div class="diff-box">' + (rows || '<div class="diff-line ctx">(无文本行差异)</div>') + '</div>';
+    }
+
+    document.getElementById("snapshotsSection").addEventListener("click", async (e) => {
+      const prevBtn = e.target.closest("button[data-preview-snap]");
+      if (prevBtn) {
+        const sid = prevBtn.dataset.previewSnap;
+        try {
+          const out = await sendAction({ action: "preview_snapshot", snapshot_id: sid });
+          currentDiffPreview = out.preview;
+          renderDiffBox(currentDiffPreview);
+        } catch (err) {
+          showToast(err.message, true);
+        }
+        return;
+      }
+      const undoBtn = e.target.closest("button[data-undo-snap]");
+      if (undoBtn) {
+        const sid = undoBtn.dataset.undoSnap;
+        try {
+          const out = await sendAction({ action: "undo_snapshot", snapshot_id: sid });
+          currentDiffPreview = null;
+          state = out.snapshot;
+          render();
+          showToast(out.message);
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      }
+    });
+
     document.getElementById("localPinSection").addEventListener("click", async (e) => {
       const btn = e.target.closest("#resetPinBtn");
       if (!btn) return;
@@ -2899,7 +3633,7 @@ function buildUnifiedControlHtml({ isLocalAdmin = false }) {
           state = out.snapshot;
           render();
         } catch {}
-      }, 2500);
+      }, 1500);
     } else {
       window.addEventListener("message", (ev) => {
         if (ev.source !== window.parent) return;
@@ -3238,7 +3972,7 @@ function renderAuthorizePage(params, csrfToken, errorMsg = "", isLocked = false)
 </html>`;
 }
 
-async function handleJsonRpcMessage(msg) {
+async function handleJsonRpcMessage(msg, rpcContext = {}) {
   if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
     return {
       jsonrpc: "2.0",
@@ -3248,9 +3982,16 @@ async function handleJsonRpcMessage(msg) {
   }
 
   const { id, method, params } = msg;
+  lastMcpRequestAt = Date.now();
 
   // JSON-RPC Notifications (no id)
   if (id === undefined) {
+    if (method === "notifications/initialized") {
+      console.log("[MCP] 客户端已确认就绪 (notifications/initialized)");
+    } else {
+      console.log(`[MCP] 收到客户端通知: ${method}`);
+    }
+    notifyOverlay("activity");
     return null;
   }
 
@@ -3261,9 +4002,13 @@ async function handleJsonRpcMessage(msg) {
         const negotiatedVersion = SUPPORTED_MCP_VERSIONS.includes(requestedVersion)
           ? requestedVersion
           : SUPPORTED_MCP_VERSIONS[0];
+        lastHandshakeAt = Date.now();
+        lastClientName = String(params?.clientInfo?.name || "unknown");
+        lastProtocolVersion = negotiatedVersion;
         console.log(
-          `[MCP] 收到客户端握手 (initialize): client=${params?.clientInfo?.name || "unknown"} version=${requestedVersion} -> ${negotiatedVersion}`
+          `[MCP] 收到客户端握手 (initialize): client=${lastClientName} version=${requestedVersion} -> ${negotiatedVersion}`
         );
+        notifyOverlay("activity");
 
         return {
           jsonrpc: "2.0",
@@ -3273,10 +4018,11 @@ async function handleJsonRpcMessage(msg) {
             capabilities: {
               tools: { listChanged: false },
               resources: { subscribe: false, listChanged: false },
+              logging: {},
             },
             serverInfo: {
               name: "local-fs-mcp",
-              version: "0.1.0",
+              version: "0.2.0",
             },
             instructions:
               "已连接到受三档权限保护的本地文件 MCP 服务。跨工作区或受限写操作会自动在用户输入框正上方弹出实时审批悬浮条并在点击允许后当场返回结果；当用户主动要求查看或切换【只读模式 / 自主处理 / 完全放行】权限选项卡时，请调用 open_permission_panel 工具。",
@@ -3285,6 +4031,7 @@ async function handleJsonRpcMessage(msg) {
       }
 
       case "ping":
+        notifyOverlay("activity");
         return { jsonrpc: "2.0", id, result: {} };
 
       case "resources/list":
@@ -3331,6 +4078,7 @@ async function handleJsonRpcMessage(msg) {
 
       case "tools/list":
         console.log(`[MCP] 已向 Gemini 同步工具列表 (共 ${TOOLS.length} 项) — 连接已生效！`);
+        notifyOverlay("activity");
         return {
           jsonrpc: "2.0",
           id,
@@ -3340,8 +4088,50 @@ async function handleJsonRpcMessage(msg) {
       case "tools/call": {
         const toolName = String(params?.name || "");
         const toolArgs = params?.arguments || {};
+        const progressToken = params?._meta?.progressToken;
+        const isInternalUiCall = toolName === "ui_apply_decision";
+
+        const sendClientProgress = (progress, message) => {
+          if (typeof rpcContext.emitProgress === "function") {
+            rpcContext.emitProgress({
+              progressToken,
+              progress,
+              message,
+            });
+          }
+        };
+
+        let task = null;
+        if (!isInternalUiCall) {
+          totalToolCalls += 1;
+          const targetHint = String(toolArgs?.path || toolArgs?.command || toolArgs?.query || "");
+          task = beginActiveTask({
+            toolName,
+            target: targetHint,
+            stage: "正在执行",
+            onProgress: ({ task: t, elapsedSec, message }) => {
+              sendClientProgress(t.reportCount, `${message} (第 ${t.reportCount} 次心跳)`);
+            },
+          });
+        }
+
+        const toolContext = {
+          onStageChange: (stage, target) => {
+            if (!task) return;
+            updateActiveTask(task.id, {
+              stage,
+              ...(target ? { target: String(target).slice(0, 140) } : {}),
+            });
+          },
+          onOutputBytes: (bytes) => {
+            if (!task) return;
+            task.outputBytes = bytes;
+          },
+        };
+
         try {
-          const callResult = executeMcpTool(toolName, toolArgs);
+          const callResult = await executeMcpTool(toolName, toolArgs, toolContext);
+          if (task) endActiveTask(task.id, { status: callResult?.isError ? "error" : "ok" });
           return {
             jsonrpc: "2.0",
             id,
@@ -3352,18 +4142,31 @@ async function handleJsonRpcMessage(msg) {
             const ap = toolErr.approval;
             // 当本机原生输入框悬浮窗在线时，立即在 Gemini 输入框正上方弹出卡片并挂起等待用户点击！
             if (isOverlayDaemonOnline()) {
+              if (task) {
+                updateActiveTask(task.id, {
+                  stage: "等待本机悬浮窗审批",
+                  target: formatDisplayPath(ap.targetPath),
+                });
+              }
               notifyOverlay("show_approval", ap.id);
+              sendClientProgress(0, `等待用户在本机悬浮窗确认审批 #${ap.id} (${ap.toolName})`);
               console.log(`[悬浮窗唤醒] 已在输入框上方弹出审批 #${ap.id}，正在等待用户点击...`);
               const decision = await waitForApprovalDecision(ap.id, 55_000);
               if (decision === "approved") {
+                if (task) {
+                  updateActiveTask(task.id, { stage: "已获批，继续执行" });
+                }
+                sendClientProgress(1, `已获得用户放行 #${ap.id}，正在继续执行 ${toolName}...`);
                 try {
-                  const resumedResult = executeMcpTool(toolName, toolArgs);
+                  const resumedResult = await executeMcpTool(toolName, toolArgs, toolContext);
+                  if (task) endActiveTask(task.id, { status: resumedResult?.isError ? "error" : "ok" });
                   return {
                     jsonrpc: "2.0",
                     id,
                     result: resumedResult,
                   };
                 } catch (retryErr) {
+                  if (task) endActiveTask(task.id, { status: "error", error: retryErr.message });
                   return {
                     jsonrpc: "2.0",
                     id,
@@ -3375,6 +4178,7 @@ async function handleJsonRpcMessage(msg) {
                 }
               }
               if (decision === "denied") {
+                if (task) endActiveTask(task.id, { status: "denied", error: "用户拒绝" });
                 return {
                   jsonrpc: "2.0",
                   id,
@@ -3389,6 +4193,9 @@ async function handleJsonRpcMessage(msg) {
                   },
                 };
               }
+              if (task) endActiveTask(task.id, { status: "timeout", error: "审批等待超时" });
+            } else if (task) {
+              endActiveTask(task.id, { status: "approval_needed", error: "需要本机审批" });
             }
 
             // 无悬浮窗在线或等待超时兜底
@@ -3410,6 +4217,7 @@ async function handleJsonRpcMessage(msg) {
               },
             };
           }
+          if (task) endActiveTask(task.id, { status: "error", error: toolErr.message });
           return {
             jsonrpc: "2.0",
             id,
@@ -3943,6 +4751,7 @@ const mcpServer = http.createServer(async (req, res) => {
 
     // MCP Streamable HTTP Endpoint (/mcp)
     if (pathname === "/mcp") {
+      lastHttpRequestAt = Date.now();
       const token = extractBearerToken(req);
       const tokenRecord = token ? accessTokens.get(token) : null;
       if (!tokenRecord || tokenRecord.expiresAt <= Date.now()) {
@@ -4021,7 +4830,7 @@ const mcpServer = http.createServer(async (req, res) => {
               error: { code: -32600, message: "Empty batch" },
             });
           }
-          const responses = (await Promise.all(payload.map(handleJsonRpcMessage))).filter(Boolean);
+          const responses = (await Promise.all(payload.map((m) => handleJsonRpcMessage(m)))).filter(Boolean);
           if (responses.length === 0) {
             res.writeHead(202, buildSecurityHeaders(req, extraHeaders));
             res.end();
@@ -4030,7 +4839,114 @@ const mcpServer = http.createServer(async (req, res) => {
           return sendJson(req, res, 200, responses, extraHeaders);
         }
 
-        const response = await handleJsonRpcMessage(payload);
+        // 若单次调用耗时超过 SSE_UPGRADE_DELAY_MS 且客户端声明支持 text/event-stream，
+        // 则自动切换为 Streamable HTTP SSE 流，持续推送进度通知与保活心跳，防止长等待被网关/客户端误判为断连
+        const acceptsSse = String(req.headers.accept || "").toLowerCase().includes("text/event-stream");
+        let sseActive = false;
+        let clientClosed = false;
+        let sseKeepaliveTimer = null;
+
+        const writeSseEvent = (dataObj, eventName = "message") => {
+          if (!sseActive || clientClosed || res.writableEnded || res.destroyed) return;
+          try {
+            res.write(`event: ${eventName}\ndata: ${JSON.stringify(dataObj)}\n\n`);
+          } catch {}
+        };
+
+        const writeSseComment = (comment) => {
+          if (!sseActive || clientClosed || res.writableEnded || res.destroyed) return;
+          try {
+            res.write(`: ${comment}\n\n`);
+          } catch {}
+        };
+
+        const startSseStream = (reasonText = "working") => {
+          if (sseActive || clientClosed || res.headersSent || res.writableEnded || res.destroyed) return;
+          sseActive = true;
+          res.writeHead(
+            200,
+            buildSecurityHeaders(
+              req,
+              {
+                ...extraHeaders,
+                "Content-Type": "text/event-stream; charset=utf-8",
+                "Cache-Control": "no-cache, no-transform",
+                Connection: "keep-alive",
+                "X-Accel-Buffering": "no",
+              },
+              corsOrigin
+            )
+          );
+          if (typeof res.flushHeaders === "function") res.flushHeaders();
+          writeSseComment(`connected (${reasonText})`);
+          const initToken = payload?.params?._meta?.progressToken;
+          if (initToken !== undefined && initToken !== null) {
+            writeSseEvent({
+              jsonrpc: "2.0",
+              method: "notifications/progress",
+              params: {
+                progressToken: initToken,
+                progress: 0,
+                message: `本地 MCP 服务正在处理 ${payload?.params?.name || payload?.method || "请求"}...`,
+              },
+            });
+          }
+          sseKeepaliveTimer = setInterval(() => {
+            writeSseComment(`keepalive ${new Date().toISOString()}`);
+          }, PROGRESS_REPORT_INTERVAL_MS);
+          if (typeof sseKeepaliveTimer.unref === "function") sseKeepaliveTimer.unref();
+        };
+
+        let upgradeTimer = null;
+        if (acceptsSse && payload?.id !== undefined) {
+          upgradeTimer = setTimeout(() => {
+            startSseStream("long-running");
+          }, SSE_UPGRADE_DELAY_MS);
+          if (typeof upgradeTimer.unref === "function") upgradeTimer.unref();
+        }
+
+        const onClose = () => {
+          clientClosed = true;
+          if (upgradeTimer) clearTimeout(upgradeTimer);
+          if (sseKeepaliveTimer) clearInterval(sseKeepaliveTimer);
+        };
+        req.on("close", onClose);
+        res.on("close", onClose);
+
+        const response = await handleJsonRpcMessage(payload, {
+          emitProgress: ({ progressToken, progress, message }) => {
+            if (!acceptsSse) return;
+            if (!sseActive) startSseStream("progress");
+            if (progressToken !== undefined && progressToken !== null) {
+              writeSseEvent({
+                jsonrpc: "2.0",
+                method: "notifications/progress",
+                params: { progressToken, progress, message },
+              });
+            }
+            writeSseEvent({
+              jsonrpc: "2.0",
+              method: "notifications/message",
+              params: { level: "info", logger: "local-fs-mcp", data: message },
+            });
+          },
+        });
+
+        if (upgradeTimer) clearTimeout(upgradeTimer);
+        if (sseKeepaliveTimer) clearInterval(sseKeepaliveTimer);
+        req.off("close", onClose);
+        res.off("close", onClose);
+
+        if (clientClosed || res.writableEnded || res.destroyed) return;
+
+        if (sseActive) {
+          if (response) {
+            writeSseEvent(response, "message");
+          }
+          res.end();
+          return;
+        }
+
         if (!response) {
           res.writeHead(202, buildSecurityHeaders(req, extraHeaders));
           res.end();
@@ -4160,6 +5076,18 @@ const localAdminServer = http.createServer(async (req, res) => {
           JSON.stringify({
             ok: true,
             message: `已切换默认工作区: ${newDir}`,
+            snapshot: getPanelSnapshot("", true),
+          })
+        );
+        return;
+      }
+      if (body.action === "preview_snapshot") {
+        const preview = getSnapshotDiffPreview(String(body.snapshot_id || ""));
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            preview,
             snapshot: getPanelSnapshot("", true),
           })
         );
