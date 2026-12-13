@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -241,12 +242,20 @@ function saveSnapshotsIndex() {
   }
 }
 
-function recordFileSnapshot({ tool, targetPath, backupPath = null, trashPath = null, existedBefore = true }) {
+function recordFileSnapshot({
+  tool,
+  targetPath,
+  sourcePath = null,
+  backupPath = null,
+  trashPath = null,
+  existedBefore = true,
+}) {
   const entry = {
     id: crypto.randomBytes(4).toString("hex"),
     time: new Date().toISOString(),
     tool,
     targetPath,
+    ...(sourcePath ? { sourcePath, sourceDisplayPath: formatDisplayPath(sourcePath) } : {}),
     displayPath: formatDisplayPath(targetPath),
     existedBefore,
     backupPath,
@@ -262,6 +271,16 @@ function recordFileSnapshot({ tool, targetPath, backupPath = null, trashPath = n
   return entry;
 }
 
+function moveFileSafeCrossVolume(fromPath, toPath) {
+  fs.mkdirSync(path.dirname(toPath), { recursive: true });
+  try {
+    fs.renameSync(fromPath, toPath);
+  } catch {
+    fs.copyFileSync(fromPath, toPath);
+    fs.unlinkSync(fromPath);
+  }
+}
+
 function undoSnapshotEntry(snapshotId = "") {
   const entry = snapshotId
     ? recentSnapshots.find((s) => s.id === snapshotId && !s.reverted)
@@ -270,6 +289,9 @@ function undoSnapshotEntry(snapshotId = "") {
     throw new Error(snapshotId ? `未找到可回滚的快照: ${snapshotId}` : "当前没有可回滚的文件修改记录");
   }
   assertNotHardBlocked(entry.targetPath, entry.targetPath, entry.targetPath, true);
+  if (entry.sourcePath) {
+    assertNotHardBlocked(entry.sourcePath, entry.sourcePath, entry.sourcePath, true);
+  }
 
   if (entry.tool === "delete_file") {
     if (!entry.trashPath || !fs.existsSync(entry.trashPath)) {
@@ -277,6 +299,15 @@ function undoSnapshotEntry(snapshotId = "") {
     }
     fs.mkdirSync(path.dirname(entry.targetPath), { recursive: true });
     fs.copyFileSync(entry.trashPath, entry.targetPath);
+  } else if (entry.tool === "move_file" && entry.sourcePath) {
+    if (!fs.existsSync(entry.targetPath)) {
+      throw new Error(`移动后的目标文件已不存在，无法自动移回原位: ${entry.displayPath}`);
+    }
+    moveFileSafeCrossVolume(entry.targetPath, entry.sourcePath);
+    if (entry.existedBefore && entry.backupPath && fs.existsSync(entry.backupPath)) {
+      fs.mkdirSync(path.dirname(entry.targetPath), { recursive: true });
+      fs.copyFileSync(entry.backupPath, entry.targetPath);
+    }
   } else if (entry.existedBefore) {
     if (!entry.backupPath || !fs.existsSync(entry.backupPath)) {
       throw new Error(`修改前备份文件已丢失，无法回滚: ${entry.displayPath}`);
@@ -284,17 +315,11 @@ function undoSnapshotEntry(snapshotId = "") {
     fs.mkdirSync(path.dirname(entry.targetPath), { recursive: true });
     fs.copyFileSync(entry.backupPath, entry.targetPath);
   } else {
-    // 原本是新建的文件：撤销时移入隔离回收站，避免彻底丢失
+    // 原本是新建（或复制生成）的文件：撤销时移入隔离回收站，避免彻底丢失
     if (fs.existsSync(entry.targetPath) && fs.lstatSync(entry.targetPath).isFile()) {
       const stamp = new Date().toISOString().replace(/[:.]/g, "-");
       const trashPath = path.join(TRASH_DIR, `${safeBackupPathSegment(entry.targetPath)}.undo-${stamp}`);
-      fs.mkdirSync(path.dirname(trashPath), { recursive: true });
-      try {
-        fs.renameSync(entry.targetPath, trashPath);
-      } catch {
-        fs.copyFileSync(entry.targetPath, trashPath);
-        fs.unlinkSync(entry.targetPath);
-      }
+      moveFileSafeCrossVolume(entry.targetPath, trashPath);
     }
   }
 
@@ -567,6 +592,10 @@ function getSnapshotDiffPreview(snapshotId = "") {
   let summaryText = "";
   if (entry.tool === "delete_file") {
     summaryText = `移入回收站 (-${diff.removedLines} 行)`;
+  } else if (entry.tool === "move_file") {
+    summaryText = `移动/重命名 (${entry.sourceDisplayPath || "原路径"} -> ${entry.displayPath})`;
+  } else if (entry.tool === "copy_file") {
+    summaryText = `复制文件 (${entry.sourceDisplayPath || "源路径"} -> ${entry.displayPath})`;
   } else if (!entry.existedBefore) {
     summaryText = `新建文件 (+${diff.addedLines} 行)`;
   } else {
@@ -1130,7 +1159,7 @@ function isInsideAuthorizedZone(effectiveTarget) {
   return false;
 }
 
-function consumeMatchingGrant(effectiveTarget, isWrite) {
+function consumeMatchingGrant(effectiveTarget, isWrite, peekOnly = false) {
   const now = Date.now();
   const normKey = path.resolve(effectiveTarget).toLowerCase();
   for (const [id, grant] of oneTimeGrants.entries()) {
@@ -1139,9 +1168,11 @@ function consumeMatchingGrant(effectiveTarget, isWrite) {
       continue;
     }
     if (grant.normPath === normKey && (!isWrite || grant.allowWrite)) {
-      grant.remainingUses -= 1;
-      if (grant.remainingUses <= 0) {
-        oneTimeGrants.delete(id);
+      if (!peekOnly) {
+        grant.remainingUses -= 1;
+        if (grant.remainingUses <= 0) {
+          oneTimeGrants.delete(id);
+        }
       }
       return true;
     }
@@ -1202,7 +1233,7 @@ function createOrReuseApproval({ toolName, isWrite, targetPath, reason, summary,
   return approval;
 }
 
-function authorizeFileAccess({ userPath = ".", isWrite = false, toolName, summary = "" }) {
+function authorizeFileAccess({ userPath = ".", isWrite = false, toolName, summary = "", peekOnly = false }) {
   if (typeof userPath !== "string" || userPath.trim() === "") {
     userPath = ".";
   }
@@ -1216,7 +1247,7 @@ function authorizeFileAccess({ userPath = ".", isWrite = false, toolName, summar
   assertNotHardBlocked(userPath, candidate, effectiveTarget, isWrite);
 
   // 第二关：检查是否已有用户刚刚点过批准的单次通行证
-  if (consumeMatchingGrant(effectiveTarget, isWrite)) {
+  if (consumeMatchingGrant(effectiveTarget, isWrite, peekOnly)) {
     return effectiveTarget;
   }
 
@@ -1308,6 +1339,547 @@ const IGNORED_SCAN_DIRS = new Set([
   ".next",
   "dist",
 ]);
+
+function formatHumanSize(bytes) {
+  const n = Number(bytes || 0);
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(2)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function computeFileSha256Sync(absPath, maxBytes = 50 * 1024 * 1024) {
+  const st = fs.lstatSync(absPath);
+  if (!st.isFile() || st.size > maxBytes) return null;
+  const hash = crypto.createHash("sha256");
+  const fd = fs.openSync(absPath, "r");
+  try {
+    const chunk = Buffer.allocUnsafe(64 * 1024);
+    let bytesRead = 0;
+    while ((bytesRead = fs.readSync(fd, chunk, 0, chunk.length, null)) > 0) {
+      hash.update(chunk.subarray(0, bytesRead));
+    }
+    return hash.digest("hex");
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function decodeXmlEntities(str) {
+  return String(str || "")
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => {
+      const cp = parseInt(hex, 16);
+      return Number.isFinite(cp) ? String.fromCodePoint(cp) : "";
+    })
+    .replace(/&#(\d+);/g, (_, dec) => {
+      const cp = parseInt(dec, 10);
+      return Number.isFinite(cp) ? String.fromCodePoint(cp) : "";
+    })
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+}
+
+// 零外部依赖安全读取 ZIP (OpenXML .docx / .xlsx / .pptx) 指定条目，内置防 Zip Bomb 硬限流
+function extractZipEntriesSafe(zipBuf, filterFn) {
+  const MAX_SINGLE_ENTRY = 4 * 1024 * 1024;
+  const MAX_TOTAL_UNCOMP = 8 * 1024 * 1024;
+  const MAX_MATCHED_ENTRIES = 60;
+
+  if (zipBuf.length < 22 || zipBuf.readUInt32LE(0) !== 0x04034b50) {
+    throw new Error("无效的 OpenXML / ZIP 文件格式");
+  }
+
+  let eocdOffset = -1;
+  const minSearch = Math.max(0, zipBuf.length - 65558);
+  for (let i = zipBuf.length - 22; i >= minSearch; i--) {
+    if (zipBuf.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset < 0) {
+    throw new Error("未找到 ZIP 中央目录结尾记录 (EOCD)");
+  }
+
+  const totalEntries = zipBuf.readUInt16LE(eocdOffset + 10);
+  const cdOffset = zipBuf.readUInt32LE(eocdOffset + 16);
+  if (totalEntries > 4000) {
+    throw new Error(`文档内部条目数过多 (${totalEntries})，触发安全保护拦截`);
+  }
+
+  const extracted = new Map();
+  let pos = cdOffset;
+  let totalUncomp = 0;
+
+  for (let idx = 0; idx < totalEntries && pos + 46 <= zipBuf.length; idx++) {
+    if (zipBuf.readUInt32LE(pos) !== 0x02014b50) break;
+    const method = zipBuf.readUInt16LE(pos + 10);
+    const compSize = zipBuf.readUInt32LE(pos + 20);
+    const uncompSize = zipBuf.readUInt32LE(pos + 24);
+    const nameLen = zipBuf.readUInt16LE(pos + 28);
+    const extraLen = zipBuf.readUInt16LE(pos + 30);
+    const commentLen = zipBuf.readUInt16LE(pos + 32);
+    const lfhOffset = zipBuf.readUInt32LE(pos + 42);
+    const entryName = zipBuf.subarray(pos + 46, pos + 46 + nameLen).toString("utf8");
+    pos += 46 + nameLen + extraLen + commentLen;
+
+    if (!filterFn(entryName)) continue;
+    if (extracted.size >= MAX_MATCHED_ENTRIES) break;
+    if (uncompSize > MAX_SINGLE_ENTRY || totalUncomp + uncompSize > MAX_TOTAL_UNCOMP) {
+      throw new Error("文档解压体积超出安全阈值 (防 Zip Bomb 保护)");
+    }
+    if (lfhOffset + 30 > zipBuf.length || zipBuf.readUInt32LE(lfhOffset) !== 0x04034b50) {
+      continue;
+    }
+
+    const lfhNameLen = zipBuf.readUInt16LE(lfhOffset + 26);
+    const lfhExtraLen = zipBuf.readUInt16LE(lfhOffset + 28);
+    const dataStart = lfhOffset + 30 + lfhNameLen + lfhExtraLen;
+    if (dataStart + compSize > zipBuf.length) continue;
+    const compSlice = zipBuf.subarray(dataStart, dataStart + compSize);
+
+    let outBuf;
+    if (method === 0) {
+      outBuf = compSlice;
+    } else if (method === 8) {
+      outBuf = zlib.inflateRawSync(compSlice, { maxOutputLength: MAX_SINGLE_ENTRY });
+    } else {
+      continue;
+    }
+    totalUncomp += outBuf.length;
+    if (totalUncomp > MAX_TOTAL_UNCOMP) {
+      throw new Error("文档累计解压体积超出安全阈值");
+    }
+    extracted.set(entryName, outBuf.toString("utf8"));
+  }
+  return extracted;
+}
+
+function excelColToIndex(cellRef) {
+  const m = String(cellRef || "").match(/^([A-Z]+)/i);
+  if (!m) return -1;
+  let idx = 0;
+  for (const ch of m[1].toUpperCase()) {
+    idx = idx * 26 + (ch.charCodeAt(0) - 64);
+  }
+  return idx - 1;
+}
+
+const OFFICE_EXT_SET = new Set([".docx", ".xlsx", ".pptx"]);
+
+function extractOfficeDocumentText(absPath, ext) {
+  const MAX_OFFICE_FILE_BYTES = 16 * 1024 * 1024;
+  const stat = fs.statSync(absPath);
+  if (stat.size > MAX_OFFICE_FILE_BYTES) {
+    throw new Error(`Office 文档体积 (${formatHumanSize(stat.size)}) 超过解析上限 (16 MB)`);
+  }
+  const zipBuf = fs.readFileSync(absPath);
+
+  if (ext === ".docx") {
+    const entries = extractZipEntriesSafe(
+      zipBuf,
+      (name) => name === "word/document.xml" || /^word\/(header|footer)\d*\.xml$/.test(name)
+    );
+    const docXml = entries.get("word/document.xml");
+    if (!docXml) throw new Error("未在 .docx 中找到 word/document.xml");
+    const text = decodeXmlEntities(
+      docXml
+        .replace(/<w:tab\b[^>]*\/>/g, "\t")
+        .replace(/<w:(?:br|cr)\b[^>]*\/>/g, "\n")
+        .replace(/<\/w:tc>/g, "\t")
+        .replace(/<\/w:(?:p|tr)>/g, "\n")
+        .replace(/<[^>]+>/g, "")
+    )
+      .replace(/[ \t]+\n/g, "\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+    return { format: "docx", text };
+  }
+
+  if (ext === ".xlsx") {
+    const entries = extractZipEntriesSafe(
+      zipBuf,
+      (name) =>
+        name === "xl/sharedStrings.xml" ||
+        name === "xl/workbook.xml" ||
+        /^xl\/worksheets\/sheet\d+\.xml$/.test(name)
+    );
+    const sharedStrings = [];
+    const ssXml = entries.get("xl/sharedStrings.xml") || "";
+    const siRegex = /<si\b[^>]*>([\s\S]*?)<\/si>/g;
+    let siMatch;
+    while ((siMatch = siRegex.exec(ssXml)) !== null) {
+      const inner = decodeXmlEntities(siMatch[1].replace(/<[^>]+>/g, ""));
+      sharedStrings.push(inner);
+    }
+
+    const sheetNames = [];
+    const wbXml = entries.get("xl/workbook.xml") || "";
+    const shRegex = /<sheet\b[^>]*?\bname="([^"]*)"[^>]*>/g;
+    let shMatch;
+    while ((shMatch = shRegex.exec(wbXml)) !== null) {
+      sheetNames.push(decodeXmlEntities(shMatch[1]));
+    }
+
+    const sheetKeys = Array.from(entries.keys())
+      .filter((k) => /^xl\/worksheets\/sheet\d+\.xml$/.test(k))
+      .sort((a, b) => {
+        const na = parseInt(a.match(/sheet(\d+)\.xml/)[1], 10);
+        const nb = parseInt(b.match(/sheet(\d+)\.xml/)[1], 10);
+        return na - nb;
+      });
+
+    const outSections = [];
+    sheetKeys.forEach((key, sIdx) => {
+      const xml = entries.get(key) || "";
+      const title = sheetNames[sIdx] || `Sheet${sIdx + 1}`;
+      const rowsOut = [`## [Sheet ${sIdx + 1}] ${title}`];
+      const rowRegex = /<row\b[^>]*>([\s\S]*?)<\/row>/g;
+      let rMatch;
+      let rowCounter = 0;
+      while ((rMatch = rowRegex.exec(xml)) !== null && rowCounter < 2000) {
+        rowCounter++;
+        const cells = [];
+        const cellRegex = /<c\b([^>]*)(?:\/>|>([\s\S]*?)<\/c>)/g;
+        let cMatch;
+        while ((cMatch = cellRegex.exec(rMatch[1])) !== null) {
+          const attrs = cMatch[1] || "";
+          const inner = cMatch[2] || "";
+          const refM = attrs.match(/\br="([A-Z]+\d+)"/i);
+          const typeM = attrs.match(/\bt="([^"]+)"/);
+          const cType = typeM ? typeM[1] : "";
+          let val = "";
+          if (cType === "inlineStr") {
+            val = decodeXmlEntities(inner.replace(/<[^>]+>/g, ""));
+          } else {
+            const vM = inner.match(/<v\b[^>]*>([\s\S]*?)<\/v>/);
+            const rawV = vM ? decodeXmlEntities(vM[1]) : "";
+            if (cType === "s") {
+              const sIdxNum = parseInt(rawV, 10);
+              val = Number.isFinite(sIdxNum) && sharedStrings[sIdxNum] !== undefined ? sharedStrings[sIdxNum] : rawV;
+            } else if (cType === "b") {
+              val = rawV === "1" ? "TRUE" : "FALSE";
+            } else {
+              val = rawV;
+            }
+          }
+          val = val.replace(/\r?\n/g, " ").trim();
+          const colIdx = refM ? excelColToIndex(refM[1]) : cells.length;
+          if (colIdx >= 0 && colIdx < 120) {
+            while (cells.length < colIdx) cells.push("");
+            cells[colIdx] = val;
+          } else {
+            cells.push(val);
+          }
+        }
+        if (cells.some((c) => c !== "")) {
+          rowsOut.push(cells.join("\t"));
+        }
+      }
+      outSections.push(rowsOut.join("\n"));
+    });
+    return { format: "xlsx", text: outSections.join("\n\n").trim() };
+  }
+
+  if (ext === ".pptx") {
+    const entries = extractZipEntriesSafe(zipBuf, (name) => /^ppt\/slides\/slide\d+\.xml$/.test(name));
+    const slideKeys = Array.from(entries.keys()).sort((a, b) => {
+      const na = parseInt(a.match(/slide(\d+)\.xml/)[1], 10);
+      const nb = parseInt(b.match(/slide(\d+)\.xml/)[1], 10);
+      return na - nb;
+    });
+    const slidesOut = [];
+    for (const key of slideKeys) {
+      const slideNo = key.match(/slide(\d+)\.xml/)[1];
+      const xml = entries.get(key) || "";
+      const slideText = decodeXmlEntities(
+        xml
+          .replace(/<a:br\b[^>]*\/>/g, "\n")
+          .replace(/<\/a:p>/g, "\n")
+          .replace(/<[^>]+>/g, "")
+      )
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .join("\n");
+      slidesOut.push(`--- [Slide ${slideNo}] ---\n${slideText || "(空白页)"}`);
+    }
+    return { format: "pptx", text: slidesOut.join("\n\n").trim() };
+  }
+
+  throw new Error(`暂不支持的文档扩展名: ${ext}`);
+}
+
+function readTextOrOfficeUnified(absPath) {
+  const ext = path.extname(absPath).toLowerCase();
+  if (OFFICE_EXT_SET.has(ext)) {
+    const extracted = extractOfficeDocumentText(absPath, ext);
+    return { text: extracted.text, extractedFormat: extracted.format };
+  }
+  const stat = fs.statSync(absPath);
+  if (stat.size > CONFIG.maxFileBytes) {
+    throw new Error(
+      `文件体积 (${stat.size} bytes) 超过全文读取上限 (${CONFIG.maxFileBytes} bytes)，如查看日志末尾请传入 tail_lines 参数`
+    );
+  }
+  const buf = fs.readFileSync(absPath);
+  if (buf.includes(0)) {
+    throw new Error(
+      "检测到二进制文件。若为图片/音频请改用 read_media_file 工具；read_file 仅支持 UTF-8 文本与 .docx/.xlsx/.pptx 文档"
+    );
+  }
+  return { text: buf.toString("utf8"), extractedFormat: null };
+}
+
+function readTailLinesWindowSync(absPath, tailLinesCount) {
+  const stat = fs.statSync(absPath);
+  const windowBytes = Math.min(stat.size, CONFIG.maxFileBytes);
+  if (windowBytes === 0) {
+    return { lines: [], startLineLabel: 1, totalKnown: true, totalLines: 0 };
+  }
+  const startOffset = stat.size - windowBytes;
+  const buf = Buffer.allocUnsafe(windowBytes);
+  const fd = fs.openSync(absPath, "r");
+  try {
+    fs.readSync(fd, buf, 0, windowBytes, startOffset);
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (buf.includes(0)) {
+    throw new Error("检测到二进制文件，无法按文本行读取尾部");
+  }
+  let text = buf.toString("utf8");
+  if (startOffset > 0) {
+    // 丢弃截断在半截的第一行，保证每一行完整
+    const firstNl = text.indexOf("\n");
+    if (firstNl >= 0) text = text.slice(firstNl + 1);
+  }
+  const allWindowLines = text.split(/\r?\n/);
+  const take = Math.min(allWindowLines.length, Math.max(1, Math.min(2000, tailLinesCount)));
+  const sliced = allWindowLines.slice(allWindowLines.length - take);
+  return {
+    lines: sliced,
+    totalKnown: startOffset === 0,
+    totalLines: startOffset === 0 ? allWindowLines.length : null,
+    startLine: startOffset === 0 ? allWindowLines.length - sliced.length + 1 : null,
+  };
+}
+
+function parseJpegDimensions(buf) {
+  let offset = 2;
+  while (offset + 9 < buf.length) {
+    if (buf[offset] !== 0xff) {
+      offset++;
+      continue;
+    }
+    const marker = buf[offset + 1];
+    if (marker === 0xff) {
+      offset++;
+      continue;
+    }
+    if (marker === 0xd8 || marker === 0xd9 || (marker >= 0xd0 && marker <= 0xd7)) {
+      offset += 2;
+      continue;
+    }
+    const segLen = buf.readUInt16BE(offset + 2);
+    if (segLen < 2 || offset + 2 + segLen > buf.length) break;
+    if (
+      (marker >= 0xc0 && marker <= 0xc3) ||
+      (marker >= 0xc5 && marker <= 0xc7) ||
+      (marker >= 0xc9 && marker <= 0xcb) ||
+      (marker >= 0xcd && marker <= 0xcf)
+    ) {
+      const height = buf.readUInt16BE(offset + 5);
+      const width = buf.readUInt16BE(offset + 7);
+      return { width, height };
+    }
+    offset += 2 + segLen;
+  }
+  return null;
+}
+
+function detectMediaFileMetadata(buf, ext) {
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buf.length >= 24 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47
+  ) {
+    return {
+      kind: "image",
+      mimeType: "image/png",
+      dimensions: { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) },
+    };
+  }
+  // JPEG: FF D8 FF
+  if (buf.length >= 4 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return {
+      kind: "image",
+      mimeType: "image/jpeg",
+      dimensions: parseJpegDimensions(buf),
+    };
+  }
+  // GIF: GIF87a / GIF89a
+  if (
+    buf.length >= 10 &&
+    buf[0] === 0x47 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x38
+  ) {
+    return {
+      kind: "image",
+      mimeType: "image/gif",
+      dimensions: { width: buf.readUInt16LE(6), height: buf.readUInt16LE(8) },
+    };
+  }
+  // RIFF (WEBP or WAV)
+  if (buf.length >= 16 && buf.subarray(0, 4).toString("ascii") === "RIFF") {
+    const fourCC = buf.subarray(8, 12).toString("ascii");
+    if (fourCC === "WEBP") {
+      return { kind: "image", mimeType: "image/webp", dimensions: null };
+    }
+    if (fourCC === "WAVE") {
+      return { kind: "audio", mimeType: "audio/wav", dimensions: null };
+    }
+  }
+  // BMP: 42 4D
+  if (buf.length >= 26 && buf[0] === 0x42 && buf[1] === 0x4d && ext === ".bmp") {
+    return {
+      kind: "image",
+      mimeType: "image/bmp",
+      dimensions: {
+        width: Math.abs(buf.readInt32LE(18)),
+        height: Math.abs(buf.readInt32LE(22)),
+      },
+    };
+  }
+  // OGG: OggS
+  if (buf.length >= 4 && buf.subarray(0, 4).toString("ascii") === "OggS") {
+    return { kind: "audio", mimeType: "audio/ogg", dimensions: null };
+  }
+  // MP3: ID3 or MPEG sync frame
+  if (
+    ext === ".mp3" &&
+    buf.length >= 4 &&
+    (buf.subarray(0, 3).toString("ascii") === "ID3" ||
+      (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0))
+  ) {
+    return { kind: "audio", mimeType: "audio/mpeg", dimensions: null };
+  }
+  return null;
+}
+
+function globToSafeRegExp(pattern) {
+  const raw = String(pattern || "").trim();
+  if (!raw || raw.length > 160) {
+    throw new Error("无效的 file_pattern 通配符");
+  }
+  let rx = "^";
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === "*") {
+      if (raw[i + 1] === "*") {
+        rx += ".*";
+        i++;
+      } else {
+        rx += "[^/\\\\]*";
+      }
+    } else if (ch === "?") {
+      rx += "[^/\\\\]";
+    } else if (ch === "{") {
+      const close = raw.indexOf("}", i + 1);
+      if (close > i + 1) {
+        const alts = raw
+          .slice(i + 1, close)
+          .split(",")
+          .map((s) => s.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+          .filter(Boolean);
+        rx += alts.length > 0 ? `(?:${alts.join("|")})` : "";
+        i = close;
+      } else {
+        rx += "\\{";
+      }
+    } else if ("/+?.^$|()[]\\".includes(ch)) {
+      rx += ch === "/" || ch === "\\" ? "[/\\\\]" : `\\${ch}`;
+    } else {
+      rx += ch;
+    }
+  }
+  rx += "$";
+  return new RegExp(rx, "i");
+}
+
+function applySingleEditWithEolFallback(currentText, searchStr, replaceStr, replaceAll, stepLabel = "") {
+  if (!searchStr) {
+    throw new Error(`${stepLabel}target 不能为空字符串`);
+  }
+
+  let effSearch = searchStr;
+  let effReplace = replaceStr;
+  let eolNormalized = false;
+
+  let parts = currentText.split(effSearch);
+  let occurrences = parts.length - 1;
+
+  // 若字面精确匹配为 0 处，自动尝试 CRLF / LF 行尾归一化容错匹配（保持原文件换行符风格不变）
+  if (occurrences === 0 && (currentText.includes("\r\n") || searchStr.includes("\n"))) {
+    const fileEol = currentText.includes("\r\n") ? "\r\n" : "\n";
+    const normSearch = searchStr.replace(/\r?\n/g, fileEol);
+    if (normSearch !== searchStr) {
+      const normParts = currentText.split(normSearch);
+      if (normParts.length - 1 > 0) {
+        effSearch = normSearch;
+        effReplace = replaceStr.replace(/\r?\n/g, fileEol);
+        parts = normParts;
+        occurrences = normParts.length - 1;
+        eolNormalized = true;
+      }
+    }
+  }
+
+  if (occurrences === 0) {
+    throw new Error(`${stepLabel}未在文件中找到匹配的 target 文本，请先使用 read_file 核对最新内容`);
+  }
+  if (occurrences > 1 && !replaceAll) {
+    throw new Error(
+      `${stepLabel}找到 ${occurrences} 处匹配。请提供更长的上下文使 target 唯一，或设置 replace_all: true`
+    );
+  }
+
+  const updated = replaceAll
+    ? parts.join(effReplace)
+    : currentText.replace(effSearch, () => effReplace);
+
+  return {
+    updated,
+    replacements: replaceAll ? occurrences : 1,
+    eolNormalized,
+  };
+}
+
+function renderUnifiedDiffString(diffObj, leftLabel, rightLabel, maxLines = 120) {
+  if (!diffObj || !Array.isArray(diffObj.lines) || diffObj.lines.length === 0) {
+    return "(无文本差异)";
+  }
+  const out = [`--- ${leftLabel}`, `+++ ${rightLabel}`];
+  const slice = diffObj.lines.slice(0, maxLines);
+  for (const l of slice) {
+    if (l.type === "hunk") out.push(l.text);
+    else if (l.type === "add") out.push(`+${l.text}`);
+    else if (l.type === "del") out.push(`-${l.text}`);
+    else out.push(` ${l.text}`);
+  }
+  if (diffObj.truncated || diffObj.lines.length > maxLines) {
+    out.push("... (差异预览已截断)");
+  }
+  return out.join("\n");
+}
 
 const PANEL_RESOURCE_URI = "ui://local-fs/panel.html";
 
@@ -1811,8 +2383,9 @@ const TOOLS = [
   },
   {
     name: "read_file",
-    title: "读取文本文件",
-    description: "读取文本文件内容，支持按行号范围（从 1 开始）分页读取。",
+    title: "读取文本或 Office 文档",
+    description:
+      "读取 UTF-8 文本文件以及 Office 文档 (.docx / .xlsx / .pptx) 的结构化文本内容。支持按 start_line / end_line 分页读取，也支持传入 tail_lines 秒读超大日志文件的末尾 N 行（查看图片/音频请改用 read_media_file）。",
     inputSchema: {
       type: "object",
       properties: {
@@ -1830,11 +2403,99 @@ const TOOLS = [
           description: "结束行号（包含该行，可选）。",
           minimum: 1,
         },
+        tail_lines: {
+          type: "integer",
+          description: "可选，仅读取文件末尾最后 N 行（1-2000，适合快速查看大日志文件最新输出）。",
+          minimum: 1,
+          maximum: 2000,
+        },
       },
       required: ["path"],
     },
     annotations: {
-      title: "读取文本文件",
+      title: "读取文本或 Office 文档",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "read_multiple_files",
+    title: "批量读取多个文件",
+    description:
+      "在单次调用中同时读取多个文本或 Office (.docx/.xlsx/.pptx) 文件（最多 20 个），大幅减少多轮网络往返耗时。单个文件读取失败不会中断其余文件。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        paths: {
+          type: "array",
+          description: "要批量读取的文件路径数组（1-20 个）。",
+          items: {
+            type: "string",
+          },
+        },
+        max_lines_per_file: {
+          type: "integer",
+          description: "可选，每个文件最多返回的行数上限（10-2000，省略时默认 400）。",
+          minimum: 10,
+          maximum: 2000,
+        },
+      },
+      required: ["paths"],
+    },
+    annotations: {
+      title: "批量读取多个文件",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "read_media_file",
+    title: "读取图片或音频文件",
+    description:
+      "读取本地图片 (.png/.jpg/.jpeg/.gif/.webp/.bmp) 或音频 (.wav/.mp3/.ogg) 并以 MCP 原生多模态内容块返回（上限 4MB），让 Gemini 视觉能力直接查看本地截图或设计稿。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: {
+          type: "string",
+          description: "媒体文件相对路径或绝对路径。",
+        },
+      },
+      required: ["path"],
+    },
+    annotations: {
+      title: "读取图片或音频",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "get_file_info",
+    title: "获取文件元数据与哈希",
+    description:
+      "查看文件或目录的详细属性（大小、创建/修改时间、只读状态、文本总行数与换行格式，以及 SHA-256 校验和）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: {
+          type: "string",
+          description: "目标文件或目录路径。",
+        },
+        include_hash: {
+          type: "boolean",
+          description: "是否计算文件的 SHA-256 哈希值（省略时默认 true，仅对 <=50MB 普通文件计算）。",
+        },
+      },
+      required: ["path"],
+    },
+    annotations: {
+      title: "获取文件元数据与哈希",
       readOnlyHint: true,
       destructiveHint: false,
       idempotentHint: true,
@@ -1874,7 +2535,8 @@ const TOOLS = [
   {
     name: "edit_file",
     title: "局部编辑文件",
-    description: "对已有文本文件进行精确片段替换（修改前自动备份）。replace_all 默认为 false。",
+    description:
+      "对已有文本文件进行精确片段替换（修改前自动备份并支持 CRLF/LF 行尾自动容错对齐）。既可传单组 target + replacement，也可传 edits 数组一次性完成多处修改；设 dry_run: true 可仅预览 Unified Diff 而不实际落盘。",
     inputSchema: {
       type: "object",
       properties: {
@@ -1884,18 +2546,44 @@ const TOOLS = [
         },
         target: {
           type: "string",
-          description: "文件中需要被替换的精确原始文本片段。",
+          description: "单次替换模式下需要被替换的原始文本片段（使用 edits 数组时可省略）。",
         },
         replacement: {
           type: "string",
-          description: "替换后的新文本（留空字符串表示删除该片段）。",
+          description: "单次替换模式下的新文本（使用 edits 数组时可省略）。",
         },
         replace_all: {
           type: "boolean",
           description: "是否替换所有匹配项（省略时默认 false，仅在唯一匹配时替换）。",
         },
+        edits: {
+          type: "array",
+          description: "可选，单文件多处顺序替换列表；每项包含 target、replacement 与可选 replace_all。",
+          items: {
+            type: "object",
+            properties: {
+              target: {
+                type: "string",
+                description: "需要被替换的原始文本片段。",
+              },
+              replacement: {
+                type: "string",
+                description: "替换后的新文本。",
+              },
+              replace_all: {
+                type: "boolean",
+                description: "是否替换该片段的所有匹配项。",
+              },
+            },
+            required: ["target", "replacement"],
+          },
+        },
+        dry_run: {
+          type: "boolean",
+          description: "设为 true 时仅计算并返回 Unified Diff 预览，不修改磁盘文件。",
+        },
       },
-      required: ["path", "target", "replacement"],
+      required: ["path"],
     },
     annotations: {
       title: "局部编辑文件",
@@ -1906,9 +2594,66 @@ const TOOLS = [
     },
   },
   {
+    name: "create_directory",
+    title: "新建文件夹",
+    description: "递归创建新文件夹（父目录不存在时自动一并创建，目录已存在时幂等成功）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: {
+          type: "string",
+          description: "要创建的文件夹路径。",
+        },
+      },
+      required: ["path"],
+    },
+    annotations: {
+      title: "新建文件夹",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "move_file",
+    title: "移动、重命名或复制文件",
+    description:
+      "移动、重命名文件/文件夹，或设置 copy: true 复制文件。默认 overwrite 为 false 防止误覆盖；文件移动/复制会自动记录快照，支持通过 undo_file_change 一键撤销。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        source_path: {
+          type: "string",
+          description: "源文件或目录路径。",
+        },
+        destination_path: {
+          type: "string",
+          description: "目标文件或目录路径。",
+        },
+        copy: {
+          type: "boolean",
+          description: "设为 true 时复制文件保留原件；省略或 false 时移动/重命名。",
+        },
+        overwrite: {
+          type: "boolean",
+          description: "目标文件已存在时是否允许覆盖（默认 false；允许覆盖时会自动先备份原目标文件）。",
+        },
+      },
+      required: ["source_path", "destination_path"],
+    },
+    annotations: {
+      title: "移动、重命名或复制",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+  },
+  {
     name: "delete_file",
     title: "移入安全回收站",
-    description: "安全删除文件（不会永久销毁，实际移动到受保护的隔离回收站）。",
+    description: "安全删除文件（不会永久销毁，实际移动到受保护的隔离回收站，可随时撤销恢复）。",
     inputSchema: {
       type: "object",
       properties: {
@@ -1928,15 +2673,48 @@ const TOOLS = [
     },
   },
   {
+    name: "compare_files",
+    title: "对比两个文件差异",
+    description: "对比两个文本或 Office 文档的行级 Unified Diff 差异，并统计新增/删除行数。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        left_path: {
+          type: "string",
+          description: "左侧（基准/旧版）文件路径。",
+        },
+        right_path: {
+          type: "string",
+          description: "右侧（对比/新版）文件路径。",
+        },
+        context_lines: {
+          type: "integer",
+          description: "差异块上下保留的上下文行数（0-10，默认 3）。",
+          minimum: 0,
+          maximum: 10,
+        },
+      },
+      required: ["left_path", "right_path"],
+    },
+    annotations: {
+      title: "对比文件差异",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
     name: "search_files",
-    title: "搜索文件名或内容",
-    description: "在指定目录内按文件名或文本内容搜索。path 默认为 '.'，mode 默认为 'content'。",
+    title: "搜索文件名或代码内容",
+    description:
+      "在指定目录内按文件名或文本内容递归搜索。支持 file_pattern 通配符过滤（如 '*.ts'、'*.{js,mjs}'）、is_regex 正则匹配、case_sensitive 区分大小写与 context_lines 上下文行展示。",
     inputSchema: {
       type: "object",
       properties: {
         query: {
           type: "string",
-          description: "搜索关键词（不区分大小写）。",
+          description: "搜索关键词或正则表达式。",
         },
         path: {
           type: "string",
@@ -1945,7 +2723,25 @@ const TOOLS = [
         mode: {
           type: "string",
           enum: ["name", "content"],
-          description: "搜索模式：'name' 按文件名，'content' 按文本内容。",
+          description: "搜索模式：'name' 按文件名，'content' 按文本内容（默认 'content'）。",
+        },
+        file_pattern: {
+          type: "string",
+          description: "可选，按文件名通配符过滤（如 '*.py'、'*.{ts,tsx}'）。",
+        },
+        is_regex: {
+          type: "boolean",
+          description: "是否将 query 作为正则表达式匹配（默认 false）。",
+        },
+        case_sensitive: {
+          type: "boolean",
+          description: "是否区分大小写（默认 false）。",
+        },
+        context_lines: {
+          type: "integer",
+          description: "内容搜索命中时附带前后各 N 行上下文（0-3，默认 0）。",
+          minimum: 0,
+          maximum: 3,
         },
       },
       required: ["query"],
@@ -2318,42 +3114,64 @@ async function executeMcpTool(name, rawArgs = {}, toolContext = {}) {
     }
 
     case "read_file": {
-      assertAllowedKeys(args, ["path", "start_line", "end_line"]);
+      assertAllowedKeys(args, ["path", "start_line", "end_line", "tail_lines"]);
       const target = authorizeFileAccess({
         userPath: args.path,
         isWrite: false,
         toolName: "read_file",
-        summary: "读取文本文件内容",
+        summary: args.tail_lines ? `读取文件末尾 ${args.tail_lines} 行` : "读取文件内容",
       });
 
       if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
         throw new Error(`文件不存在或不是普通文件: ${args.path}`);
       }
-      const stat = fs.statSync(target);
-      if (stat.size > CONFIG.maxFileBytes) {
-        throw new Error(`文件体积 (${stat.size} bytes) 超过安全读取上限 (${CONFIG.maxFileBytes} bytes)`);
+
+      const ext = path.extname(target).toLowerCase();
+      if (args.tail_lines !== undefined && !OFFICE_EXT_SET.has(ext)) {
+        const tailN = Math.trunc(Number(args.tail_lines));
+        if (!Number.isFinite(tailN) || tailN < 1 || tailN > 2000) {
+          throw new Error("tail_lines 必须为 1-2000 之间的正整数");
+        }
+        const tailRes = readTailLinesWindowSync(target, tailN);
+        const formatted = tailRes.lines
+          .map((line, i) =>
+            tailRes.startLine !== null ? `${tailRes.startLine + i}: ${line}` : `[tail-${tailRes.lines.length - i}]: ${line}`
+          )
+          .join("\n");
+        const header = tailRes.totalKnown
+          ? `File: ${formatDisplayPath(target)} (tail ${tailRes.lines.length} lines, lines ${tailRes.startLine || 1}-${tailRes.totalLines} of ${tailRes.totalLines})`
+          : `File: ${formatDisplayPath(target)} (last ${tailRes.lines.length} lines from large file tail window)`;
+        return {
+          content: [{ type: "text", text: `${header}\n\n${formatted}` }],
+          isError: false,
+        };
       }
 
-      const buf = fs.readFileSync(target);
-      if (buf.includes(0)) {
-        throw new Error("检测到二进制文件，read_file 仅支持读取 UTF-8 文本文件");
-      }
-
-      const raw = buf.toString("utf8");
+      const { text: raw, extractedFormat } = readTextOrOfficeUnified(target);
       const lines = raw.split(/\r?\n/);
       const totalLines = lines.length;
-      const reqStart = args.start_line !== undefined ? Math.trunc(Number(args.start_line)) : 1;
-      const reqEnd = args.end_line !== undefined ? Math.trunc(Number(args.end_line)) : totalLines;
+
+      let reqStart = args.start_line !== undefined ? Math.trunc(Number(args.start_line)) : 1;
+      let reqEnd = args.end_line !== undefined ? Math.trunc(Number(args.end_line)) : totalLines;
+      if (args.tail_lines !== undefined) {
+        const tailN = Math.trunc(Number(args.tail_lines));
+        if (!Number.isFinite(tailN) || tailN < 1 || tailN > 2000) {
+          throw new Error("tail_lines 必须为 1-2000 之间的正整数");
+        }
+        reqStart = Math.max(1, totalLines - tailN + 1);
+        reqEnd = totalLines;
+      }
 
       if (!Number.isFinite(reqStart) || !Number.isFinite(reqEnd) || reqStart < 1 || reqEnd < 1) {
         throw new Error("start_line 与 end_line 必须为大于等于 1 的正整数");
       }
+      const fmtTag = extractedFormat ? ` [Extracted ${extractedFormat.toUpperCase()}]` : "";
       if (reqStart > totalLines) {
         return {
           content: [
             {
               type: "text",
-              text: `File: ${formatDisplayPath(target)} (共 ${totalLines} 行，请求的起始行 ${reqStart} 超出文件末尾)`,
+              text: `File: ${formatDisplayPath(target)}${fmtTag} (共 ${totalLines} 行，请求的起始行 ${reqStart} 超出文件末尾)`,
             },
           ],
           isError: false,
@@ -2371,9 +3189,187 @@ async function executeMcpTool(name, rawArgs = {}, toolContext = {}) {
         content: [
           {
             type: "text",
-            text: `File: ${formatDisplayPath(target)} (lines ${start}-${end} of ${totalLines})\n\n${slice}`,
+            text: `File: ${formatDisplayPath(target)}${fmtTag} (lines ${start}-${end} of ${totalLines})\n\n${slice}`,
           },
         ],
+        isError: false,
+      };
+    }
+
+    case "read_multiple_files": {
+      assertAllowedKeys(args, ["paths", "max_lines_per_file"]);
+      if (!Array.isArray(args.paths) || args.paths.length === 0 || args.paths.length > 20) {
+        throw new Error("paths 必须为包含 1-20 个文件路径的非空数组");
+      }
+      const maxLines =
+        args.max_lines_per_file !== undefined
+          ? Math.min(2000, Math.max(10, Math.trunc(Number(args.max_lines_per_file))))
+          : 400;
+
+      // 第一遍 peekOnly 预检权限，防止中途某个越界文件触发审批时提前消耗前面文件的单次通行证
+      for (const p of args.paths) {
+        authorizeFileAccess({
+          userPath: String(p || ""),
+          isWrite: false,
+          toolName: "read_multiple_files",
+          summary: `批量读取 (${args.paths.length} 个文件)`,
+          peekOnly: true,
+        });
+      }
+
+      const sections = [];
+      let totalOutputBytes = 0;
+      const maxBatchBytes = CONFIG.maxFileBytes * 2;
+
+      for (const rawPath of args.paths) {
+        const pStr = String(rawPath || "");
+        const target = authorizeFileAccess({
+          userPath: pStr,
+          isWrite: false,
+          toolName: "read_multiple_files",
+          summary: "批量读取文件",
+        });
+        const disp = formatDisplayPath(target);
+        try {
+          if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
+            sections.push(`=== File: ${disp} ===\n[跳过/错误] 文件不存在或不是普通文件`);
+            continue;
+          }
+          const { text, extractedFormat } = readTextOrOfficeUnified(target);
+          const allLines = text.split(/\r?\n/);
+          const takeLines = allLines.slice(0, maxLines);
+          const numbered = takeLines.map((l, idx) => `${idx + 1}: ${l}`).join("\n");
+          const truncNote =
+            allLines.length > maxLines
+              ? `\n... (共 ${allLines.length} 行，已按 max_lines_per_file=${maxLines} 截断)`
+              : "";
+          const tag = extractedFormat ? ` [${extractedFormat.toUpperCase()}]` : "";
+          const block = `=== File: ${disp}${tag} (${Math.min(allLines.length, maxLines)}/${allLines.length} lines) ===\n${numbered}${truncNote}`;
+          const blockBytes = Buffer.byteLength(block, "utf8");
+          if (totalOutputBytes + blockBytes > maxBatchBytes) {
+            sections.push(`=== File: ${disp} ===\n[已截断] 批量读取总输出体积达到安全上限 (${formatHumanSize(maxBatchBytes)})`);
+            break;
+          }
+          totalOutputBytes += blockBytes;
+          sections.push(block);
+        } catch (err) {
+          sections.push(`=== File: ${disp} ===\n[读取错误] ${err.message}`);
+        }
+      }
+
+      return {
+        content: [{ type: "text", text: sections.join("\n\n") }],
+        isError: false,
+      };
+    }
+
+    case "read_media_file": {
+      assertAllowedKeys(args, ["path"]);
+      const MAX_MEDIA_BYTES = 4 * 1024 * 1024;
+      const target = authorizeFileAccess({
+        userPath: args.path,
+        isWrite: false,
+        toolName: "read_media_file",
+        summary: "读取图片或音频多模态文件",
+      });
+
+      if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
+        throw new Error(`媒体文件不存在或不是普通文件: ${args.path}`);
+      }
+      const stat = fs.statSync(target);
+      if (stat.size === 0) {
+        throw new Error("媒体文件为空 (0 bytes)");
+      }
+      if (stat.size > MAX_MEDIA_BYTES) {
+        throw new Error(
+          `媒体文件体积 (${formatHumanSize(stat.size)}) 超过多模态传输安全上限 (${formatHumanSize(MAX_MEDIA_BYTES)})`
+        );
+      }
+
+      const buf = fs.readFileSync(target);
+      const ext = path.extname(target).toLowerCase();
+      const meta = detectMediaFileMetadata(buf, ext);
+      if (!meta) {
+        throw new Error(
+          "不支持的媒体格式或文件头魔数校验不匹配（仅支持真实 PNG / JPEG / GIF / WebP / BMP 图片与 WAV / MP3 / OGG 音频）"
+        );
+      }
+
+      const dimInfo = meta.dimensions ? `, ${meta.dimensions.width}x${meta.dimensions.height}px` : "";
+      return {
+        content: [
+          {
+            type: meta.kind,
+            data: buf.toString("base64"),
+            mimeType: meta.mimeType,
+          },
+          {
+            type: "text",
+            text: `已加载本地媒体文件: ${formatDisplayPath(target)} (${meta.mimeType}, ${formatHumanSize(stat.size)}${dimInfo})`,
+          },
+        ],
+        isError: false,
+      };
+    }
+
+    case "get_file_info": {
+      assertAllowedKeys(args, ["path", "include_hash"]);
+      const target = authorizeFileAccess({
+        userPath: args.path,
+        isWrite: false,
+        toolName: "get_file_info",
+        summary: "查看文件元数据与校验和",
+      });
+
+      if (!fs.existsSync(target)) {
+        throw new Error(`目标路径不存在: ${args.path}`);
+      }
+      const lstat = fs.lstatSync(target);
+      const type = lstat.isSymbolicLink()
+        ? "symlink"
+        : lstat.isDirectory()
+          ? "directory"
+          : lstat.isFile()
+            ? "file"
+            : "other";
+
+      const info = {
+        path: formatDisplayPath(target),
+        type,
+        sizeBytes: lstat.isDirectory() ? undefined : lstat.size,
+        sizeHuman: lstat.isDirectory() ? undefined : formatHumanSize(lstat.size),
+        createdAt: lstat.birthtime.toISOString(),
+        modifiedAt: lstat.mtime.toISOString(),
+        accessedAt: lstat.atime.toISOString(),
+        readonly: (lstat.mode & 0o222) === 0,
+      };
+
+      if (lstat.isFile()) {
+        const wantHash = args.include_hash !== false;
+        if (wantHash) {
+          info.sha256 = computeFileSha256Sync(target) || "(文件超过 50MB，已跳过哈希计算)";
+        }
+        if (lstat.size <= CONFIG.maxFileBytes) {
+          const buf = fs.readFileSync(target);
+          const isBin = buf.includes(0);
+          info.isBinary = isBin;
+          if (!isBin) {
+            const txt = buf.toString("utf8");
+            const hasCrlf = txt.includes("\r\n");
+            const stripped = txt.replace(/\r\n/g, "");
+            const hasLf = stripped.includes("\n");
+            info.lineCount = txt === "" ? 0 : txt.split(/\r?\n/).length;
+            info.lineEnding = hasCrlf && hasLf ? "Mixed" : hasCrlf ? "CRLF" : hasLf ? "LF" : "None";
+          }
+        }
+      } else if (lstat.isDirectory()) {
+        try {
+          info.childEntryCount = fs.readdirSync(target).length;
+        } catch {}
+      }
+
+      return {
+        content: [{ type: "text", text: JSON.stringify(info, null, 2) }],
         isError: false,
       };
     }
@@ -2447,18 +3443,43 @@ async function executeMcpTool(name, rawArgs = {}, toolContext = {}) {
     }
 
     case "edit_file": {
-      assertAllowedKeys(args, ["path", "target", "replacement", "replace_all"]);
-      const searchStr = String(args.target ?? "");
-      const replaceStr = String(args.replacement ?? "");
-      if (searchStr === "") {
-        throw new Error("target 不能为空字符串");
+      assertAllowedKeys(args, ["path", "target", "replacement", "replace_all", "edits", "dry_run"]);
+      const isDryRun = Boolean(args.dry_run);
+
+      let editOperations = [];
+      if (args.edits !== undefined) {
+        if (!Array.isArray(args.edits) || args.edits.length === 0 || args.edits.length > 50) {
+          throw new Error("edits 必须为包含 1-50 个替换项的非空数组");
+        }
+        editOperations = args.edits.map((item, idx) => {
+          assertAllowedKeys(item, ["target", "replacement", "replace_all"]);
+          return {
+            target: String(item.target ?? ""),
+            replacement: String(item.replacement ?? ""),
+            replaceAll: Boolean(item.replace_all),
+            label: `[edits#${idx + 1}] `,
+          };
+        });
+      } else {
+        if (args.target === undefined || args.replacement === undefined) {
+          throw new Error("请提供 target 与 replacement，或提供 edits 数组");
+        }
+        editOperations = [
+          {
+            target: String(args.target ?? ""),
+            replacement: String(args.replacement ?? ""),
+            replaceAll: Boolean(args.replace_all),
+            label: "",
+          },
+        ];
       }
 
+      const firstPreview = editOperations[0].target.slice(0, 36);
       const target = authorizeFileAccess({
         userPath: args.path,
-        isWrite: true,
+        isWrite: !isDryRun,
         toolName: "edit_file",
-        summary: `局部替换文本 (${searchStr.slice(0, 40)}${searchStr.length > 40 ? "..." : ""})`,
+        summary: `${isDryRun ? "[预览] " : ""}局部替换 (${editOperations.length} 处片段: ${firstPreview}${editOperations[0].target.length > 36 ? "..." : ""})`,
       });
 
       if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
@@ -2475,27 +3496,57 @@ async function executeMcpTool(name, rawArgs = {}, toolContext = {}) {
       }
       const original = buf.toString("utf8");
 
-      const parts = original.split(searchStr);
-      const occurrences = parts.length - 1;
-      if (occurrences === 0) {
-        throw new Error("未在文件中找到匹配的 target 文本，请先使用 read_file 核对最新内容");
-      }
-      if (occurrences > 1 && !args.replace_all) {
-        throw new Error(
-          `找到 ${occurrences} 处匹配。请提供更长的上下文使 target 唯一，或设置 replace_all: true`
-        );
-      }
+      let updated = original;
+      let totalReplacements = 0;
+      let anyEolNormalized = false;
 
-      // 使用函数回调 () => replaceStr 避免 JS replace 将 $& / $$ / $' 等特殊符号误解析损坏文件
-      const updated = args.replace_all
-        ? parts.join(replaceStr)
-        : original.replace(searchStr, () => replaceStr);
+      for (const op of editOperations) {
+        const res = applySingleEditWithEolFallback(
+          updated,
+          op.target,
+          op.replacement,
+          op.replaceAll,
+          op.label
+        );
+        updated = res.updated;
+        totalReplacements += res.replacements;
+        if (res.eolNormalized) anyEolNormalized = true;
+      }
 
       const updatedBytes = Buffer.byteLength(updated, "utf8");
       if (updatedBytes > CONFIG.maxFileBytes) {
         throw new Error(
           `替换后文件大小 (${updatedBytes} bytes) 超过安全上限 (${CONFIG.maxFileBytes} bytes)`
         );
+      }
+
+      const disp = formatDisplayPath(target);
+      const diffObj = computeCompactDiff(original, updated, 2, 80);
+      const diffPreview = renderUnifiedDiffString(diffObj, `a/${disp}`, `b/${disp}`, 80);
+
+      if (isDryRun) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  ok: true,
+                  dryRun: true,
+                  path: disp,
+                  replacements: totalReplacements,
+                  eolNormalized: anyEolNormalized,
+                  addedLines: diffObj.addedLines,
+                  removedLines: diffObj.removedLines,
+                  diffPreview,
+                },
+                null,
+                2
+              ),
+            },
+          ],
+          isError: false,
+        };
       }
 
       const backup = backupFileIfExists(target);
@@ -2508,8 +3559,8 @@ async function executeMcpTool(name, rawArgs = {}, toolContext = {}) {
       });
       pushAuditLog({
         type: "file_edited",
-        path: formatDisplayPath(target),
-        replacements: args.replace_all ? occurrences : 1,
+        path: disp,
+        replacements: totalReplacements,
       });
 
       return {
@@ -2519,8 +3570,202 @@ async function executeMcpTool(name, rawArgs = {}, toolContext = {}) {
             text: JSON.stringify(
               {
                 ok: true,
-                path: formatDisplayPath(target),
-                replacements: args.replace_all ? occurrences : 1,
+                path: disp,
+                replacements: totalReplacements,
+                eolNormalized: anyEolNormalized,
+                addedLines: diffObj.addedLines,
+                removedLines: diffObj.removedLines,
+                backupId: backup,
+                snapshotId: snapEntry.id,
+                diffPreview,
+              },
+              null,
+              2
+            ),
+          },
+        ],
+        isError: false,
+      };
+    }
+
+    case "create_directory": {
+      assertAllowedKeys(args, ["path"]);
+      const target = authorizeFileAccess({
+        userPath: args.path,
+        isWrite: true,
+        toolName: "create_directory",
+        summary: "递归创建文件夹",
+      });
+
+      if (fs.existsSync(target)) {
+        const lstat = fs.lstatSync(target);
+        if (!lstat.isDirectory()) {
+          throw new Error(`目标路径已存在同名文件，无法创建文件夹: ${args.path}`);
+        }
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({ ok: true, path: formatDisplayPath(target), alreadyExisted: true }, null, 2),
+            },
+          ],
+          isError: false,
+        };
+      }
+
+      fs.mkdirSync(target, { recursive: true });
+      pushAuditLog({
+        type: "directory_created",
+        path: formatDisplayPath(target),
+      });
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({ ok: true, path: formatDisplayPath(target), created: true }, null, 2),
+          },
+        ],
+        isError: false,
+      };
+    }
+
+    case "move_file": {
+      assertAllowedKeys(args, ["source_path", "destination_path", "copy", "overwrite"]);
+      const isCopy = Boolean(args.copy);
+      const allowOverwrite = Boolean(args.overwrite);
+      const actionLabel = isCopy ? "复制" : "移动/重命名";
+
+      // 双端 peekOnly 预检权限，防止审批其中一端时提前耗尽另一端的单次通行证
+      authorizeFileAccess({
+        userPath: args.source_path,
+        isWrite: !isCopy,
+        toolName: "move_file",
+        summary: `${actionLabel}源路径`,
+        peekOnly: true,
+      });
+      authorizeFileAccess({
+        userPath: args.destination_path,
+        isWrite: true,
+        toolName: "move_file",
+        summary: `${actionLabel}至 ${args.destination_path}`,
+        peekOnly: true,
+      });
+
+      const srcTarget = authorizeFileAccess({
+        userPath: args.source_path,
+        isWrite: !isCopy,
+        toolName: "move_file",
+        summary: `${actionLabel}源路径`,
+      });
+      const destTarget = authorizeFileAccess({
+        userPath: args.destination_path,
+        isWrite: true,
+        toolName: "move_file",
+        summary: `${actionLabel}目标路径`,
+      });
+
+      if (!fs.existsSync(srcTarget)) {
+        throw new Error(`源路径不存在: ${args.source_path}`);
+      }
+      if (srcTarget.toLowerCase() === destTarget.toLowerCase()) {
+        throw new Error("源路径与目标路径相同，无需操作");
+      }
+
+      const srcLstat = fs.lstatSync(srcTarget);
+      if (srcLstat.isSymbolicLink()) {
+        throw new Error("安全拦截：不支持移动或复制符号链接");
+      }
+      if (srcLstat.isDirectory()) {
+        if (isCopy) {
+          throw new Error("copy: true 仅支持复制单个普通文件，不支持整目录复制");
+        }
+        if (isInsideDir(destTarget, srcTarget)) {
+          throw new Error("无法将文件夹移动到它自身的子目录中");
+        }
+        for (const protectedZone of [...HARD_BLOCKED_BOTH_DIRS, ...HARD_BLOCKED_WRITE_DIRS, WORKSPACE_REAL]) {
+          if (isInsideDir(protectedZone, srcTarget)) {
+            throw new Error("安全红线拦截：禁止整体移动当前主工作区或包含核心安全禁区的上级目录");
+          }
+        }
+        if (fs.existsSync(destTarget)) {
+          throw new Error(`目标路径已存在，无法覆盖移动文件夹: ${args.destination_path}`);
+        }
+        fs.mkdirSync(path.dirname(destTarget), { recursive: true });
+        fs.renameSync(srcTarget, destTarget);
+        pushAuditLog({
+          type: "directory_moved",
+          from: formatDisplayPath(srcTarget),
+          to: formatDisplayPath(destTarget),
+        });
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  ok: true,
+                  action: "move_directory",
+                  from: formatDisplayPath(srcTarget),
+                  to: formatDisplayPath(destTarget),
+                },
+                null,
+                2
+              ),
+            },
+          ],
+          isError: false,
+        };
+      }
+
+      if (!srcLstat.isFile()) {
+        throw new Error("仅支持移动或复制普通文件");
+      }
+
+      const destExisted = fs.existsSync(destTarget);
+      if (destExisted) {
+        const destLstat = fs.lstatSync(destTarget);
+        if (destLstat.isDirectory() || destLstat.isSymbolicLink()) {
+          throw new Error(`目标路径是一个已存在的目录或符号链接，无法覆盖: ${args.destination_path}`);
+        }
+        if (!allowOverwrite) {
+          throw new Error(`目标文件已存在 (${formatDisplayPath(destTarget)})；如需覆盖请显式设置 overwrite: true`);
+        }
+      }
+
+      const backup = destExisted ? backupFileIfExists(destTarget) : null;
+      fs.mkdirSync(path.dirname(destTarget), { recursive: true });
+      if (isCopy) {
+        fs.copyFileSync(srcTarget, destTarget);
+      } else {
+        moveFileSafeCrossVolume(srcTarget, destTarget);
+      }
+
+      const snapEntry = recordFileSnapshot({
+        tool: isCopy ? "copy_file" : "move_file",
+        targetPath: destTarget,
+        sourcePath: srcTarget,
+        backupPath: backup ? path.join(BACKUP_DIR, backup) : null,
+        existedBefore: destExisted,
+      });
+
+      pushAuditLog({
+        type: isCopy ? "file_copied" : "file_moved",
+        from: formatDisplayPath(srcTarget),
+        to: formatDisplayPath(destTarget),
+        overwrote: destExisted,
+      });
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(
+              {
+                ok: true,
+                action: isCopy ? "copy_file" : "move_file",
+                from: formatDisplayPath(srcTarget),
+                to: formatDisplayPath(destTarget),
+                overwrote: destExisted,
                 backupId: backup,
                 snapshotId: snapEntry.id,
               },
@@ -2553,14 +3798,7 @@ async function executeMcpTool(name, rawArgs = {}, toolContext = {}) {
       const stamp = new Date().toISOString().replace(/[:.]/g, "-");
       const relSeg = safeBackupPathSegment(target);
       const trashPath = path.join(TRASH_DIR, `${relSeg}.${stamp}`);
-      fs.mkdirSync(path.dirname(trashPath), { recursive: true });
-      try {
-        fs.renameSync(target, trashPath);
-      } catch {
-        // 跨分区移动（如从 C: 盘移入 J: 盘回收站）时使用复制+删除兜底
-        fs.copyFileSync(target, trashPath);
-        fs.unlinkSync(target);
-      }
+      moveFileSafeCrossVolume(target, trashPath);
 
       const snapEntry = recordFileSnapshot({
         tool: "delete_file",
@@ -2594,21 +3832,125 @@ async function executeMcpTool(name, rawArgs = {}, toolContext = {}) {
       };
     }
 
+    case "compare_files": {
+      assertAllowedKeys(args, ["left_path", "right_path", "context_lines"]);
+      const ctxLines =
+        args.context_lines !== undefined
+          ? Math.min(10, Math.max(0, Math.trunc(Number(args.context_lines))))
+          : 3;
+
+      authorizeFileAccess({
+        userPath: args.left_path,
+        isWrite: false,
+        toolName: "compare_files",
+        summary: `对比文件: ${args.left_path}`,
+        peekOnly: true,
+      });
+      authorizeFileAccess({
+        userPath: args.right_path,
+        isWrite: false,
+        toolName: "compare_files",
+        summary: `对比文件: ${args.right_path}`,
+        peekOnly: true,
+      });
+
+      const leftTarget = authorizeFileAccess({
+        userPath: args.left_path,
+        isWrite: false,
+        toolName: "compare_files",
+        summary: "读取左侧对比文件",
+      });
+      const rightTarget = authorizeFileAccess({
+        userPath: args.right_path,
+        isWrite: false,
+        toolName: "compare_files",
+        summary: "读取右侧对比文件",
+      });
+
+      if (!fs.existsSync(leftTarget) || !fs.statSync(leftTarget).isFile()) {
+        throw new Error(`左侧文件不存在或不是普通文件: ${args.left_path}`);
+      }
+      if (!fs.existsSync(rightTarget) || !fs.statSync(rightTarget).isFile()) {
+        throw new Error(`右侧文件不存在或不是普通文件: ${args.right_path}`);
+      }
+
+      const leftDoc = readTextOrOfficeUnified(leftTarget);
+      const rightDoc = readTextOrOfficeUnified(rightTarget);
+      const leftDisp = formatDisplayPath(leftTarget);
+      const rightDisp = formatDisplayPath(rightTarget);
+      const identical = leftDoc.text === rightDoc.text;
+      const diffObj = identical
+        ? { addedLines: 0, removedLines: 0, truncated: false, lines: [] }
+        : computeCompactDiff(leftDoc.text, rightDoc.text, ctxLines, 240);
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(
+              {
+                identical,
+                leftPath: leftDisp,
+                rightPath: rightDisp,
+                addedLines: diffObj.addedLines,
+                removedLines: diffObj.removedLines,
+                truncated: diffObj.truncated,
+                unifiedDiff: identical
+                  ? "(两个文件文本内容完全一致)"
+                  : renderUnifiedDiffString(diffObj, leftDisp, rightDisp, 240),
+              },
+              null,
+              2
+            ),
+          },
+        ],
+        isError: false,
+      };
+    }
+
     case "search_files": {
-      assertAllowedKeys(args, ["query", "path", "mode"]);
+      assertAllowedKeys(args, [
+        "query",
+        "path",
+        "mode",
+        "file_pattern",
+        "is_regex",
+        "case_sensitive",
+        "context_lines",
+      ]);
       const queryRaw = String(args.query || "");
-      const query = queryRaw.toLowerCase();
-      if (!query) throw new Error("query 不能为空");
+      if (!queryRaw) throw new Error("query 不能为空");
       const mode = args.mode || "content";
       if (mode !== "name" && mode !== "content") {
         throw new Error("mode 仅支持 'name' 或 'content'");
       }
 
+      const isRegex = Boolean(args.is_regex);
+      const caseSensitive = Boolean(args.case_sensitive);
+      const ctxLines =
+        args.context_lines !== undefined
+          ? Math.min(3, Math.max(0, Math.trunc(Number(args.context_lines))))
+          : 0;
+
+      const fileGlobRegex = args.file_pattern ? globToSafeRegExp(args.file_pattern) : null;
+      let searchRegex = null;
+      if (isRegex) {
+        if (queryRaw.length > 200) {
+          throw new Error("正则表达式长度超过 200 字符安全限制");
+        }
+        try {
+          searchRegex = new RegExp(queryRaw, caseSensitive ? "" : "i");
+        } catch (rxErr) {
+          throw new Error(`无效的正则表达式: ${rxErr.message}`);
+        }
+      }
+      const needle = caseSensitive ? queryRaw : queryRaw.toLowerCase();
+
       const startDir = authorizeFileAccess({
         userPath: args.path || ".",
         isWrite: false,
         toolName: "search_files",
-        summary: `搜索关键词 "${queryRaw.slice(0, 30)}" (${mode})`,
+        summary: `搜索 "${queryRaw.slice(0, 30)}" (${mode}${isRegex ? ", regex" : ""})`,
       });
 
       if (!fs.existsSync(startDir) || !fs.statSync(startDir).isDirectory()) {
@@ -2617,6 +3959,15 @@ async function executeMcpTool(name, rawArgs = {}, toolContext = {}) {
 
       const matches = [];
       const limit = 100;
+
+      const matchLineText = (str) => {
+        if (searchRegex) {
+          // 跳过超长压缩单行以防复杂正则回溯阻塞事件循环
+          if (str.length > 4096) return false;
+          return searchRegex.test(str);
+        }
+        return (caseSensitive ? str : str.toLowerCase()).includes(needle);
+      };
 
       function walk(dir) {
         if (matches.length >= limit) return;
@@ -2652,9 +4003,13 @@ async function executeMcpTool(name, rawArgs = {}, toolContext = {}) {
           if (!lstat.isFile()) continue;
 
           const disp = formatDisplayPath(full);
+          if (fileGlobRegex && !fileGlobRegex.test(entry.name) && !fileGlobRegex.test(disp)) {
+            continue;
+          }
+
           if (mode === "name") {
-            if (entry.name.toLowerCase().includes(query) || disp.toLowerCase().includes(query)) {
-              matches.push({ path: disp });
+            if (matchLineText(entry.name) || matchLineText(disp)) {
+              matches.push({ path: disp, sizeBytes: lstat.size });
             }
           } else {
             if (lstat.size > 512 * 1024) continue;
@@ -2663,12 +4018,21 @@ async function executeMcpTool(name, rawArgs = {}, toolContext = {}) {
               if (buf.includes(0)) continue;
               const lines = buf.toString("utf8").split(/\r?\n/);
               for (let i = 0; i < lines.length; i++) {
-                if (lines[i].toLowerCase().includes(query)) {
-                  matches.push({
+                if (matchLineText(lines[i])) {
+                  const hit = {
                     path: disp,
                     line: i + 1,
-                    preview: lines[i].trim().slice(0, 160),
-                  });
+                    preview: lines[i].trim().slice(0, 180),
+                  };
+                  if (ctxLines > 0) {
+                    const cFrom = Math.max(0, i - ctxLines);
+                    const cTo = Math.min(lines.length - 1, i + ctxLines);
+                    hit.context = [];
+                    for (let c = cFrom; c <= cTo; c++) {
+                      hit.context.push(`${c === i ? ">" : " "} ${c + 1}: ${lines[c].slice(0, 180)}`);
+                    }
+                  }
+                  matches.push(hit);
                   if (matches.length >= limit) break;
                 }
               }
@@ -2688,6 +4052,9 @@ async function executeMcpTool(name, rawArgs = {}, toolContext = {}) {
               {
                 query: queryRaw,
                 mode,
+                filePattern: args.file_pattern || null,
+                isRegex,
+                caseSensitive,
                 count: matches.length,
                 truncated: matches.length >= limit,
                 matches,
@@ -3738,7 +5105,7 @@ function buildUnifiedControlHtml({ isLocalAdmin = false }) {
         try {
           const initRes = await rpcCallHost("ui/initialize", {
             protocolVersion: "2026-01-26",
-            appInfo: { name: "LocalFS Permission Panel", version: "0.1.0" },
+            appInfo: { name: "LocalFS Permission Panel", version: "0.5.0" },
             appCapabilities: {},
           });
           hostCapabilities = (initRes && initRes.hostCapabilities) || {};
@@ -4079,7 +5446,7 @@ async function handleJsonRpcMessage(msg, rpcContext = {}) {
             },
             serverInfo: {
               name: "local-fs-mcp",
-              version: "0.2.0",
+              version: "0.5.0",
             },
             instructions:
               "已连接到受三档权限保护的本地文件 MCP 服务。跨工作区或受限写操作会自动在用户输入框正上方弹出实时审批悬浮条并在点击允许后当场返回结果；当用户主动要求查看或切换【只读模式 / 自主处理 / 完全放行】权限选项卡时，请调用 open_permission_panel 工具。",
@@ -5204,7 +6571,7 @@ mcpServer.listen(CONFIG.port, CONFIG.host, () => {
   localAdminServer.listen(CONFIG.adminPort, CONFIG.host, () => {
     fs.writeFileSync(OVERLAY_TOKEN_PATH, OVERLAY_SECRET, { mode: 0o600 });
     console.log("============================================================");
-    console.log("  🛡️ 本地文件 MCP 服务器 v0.2.0 (Workbench) 已启动");
+    console.log("  🛡️ 本地文件 MCP 服务器 v0.5.0 已启动");
     console.log("============================================================");
     console.log(`  公网固定入口 : ${CONFIG.publicOrigin}/mcp`);
     console.log(`  本地 MCP监听 : http://${CONFIG.host}:${CONFIG.port}/mcp`);

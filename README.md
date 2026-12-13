@@ -6,7 +6,7 @@
 
 **专为 Gemini 官方网页端 & Windows 客户端（Spark / 关联应用）打造的 100% 合规本地文件 MCP 工具**
 
-[![Version](https://img.shields.io/badge/Version-0.2.0--workbench-orange.svg)](#)
+[![Version](https://img.shields.io/badge/Version-0.5.0--fullsuite-orange.svg)](#)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-18%2B%20(Zero%20Deps)-339933.svg)](https://nodejs.org/)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%2B%20OAuth%202.1-6366f1.svg)](https://modelcontextprotocol.io/)
@@ -39,6 +39,12 @@
   - 🔒 **只读模式 (`read_only`)**：仅允许读取主工作区，任何写入或越界操作均需人工审批；
   - ⚖️ **自主处理 (`auto_workspace`，默认)**：主工作区内自由读写，访问工作区外路径或执行命令时自动弹出审批卡片（支持单次放行 / 信任该目录 / 拒绝）；
   - 🔓 **完全放行 (`full_access`)**：常规路径与命令免批执行，但仍保留系统硬禁区防护。
+- **多模态看图 & 零依赖 Office 文档直读**：
+  - 内置 `read_media_file`（魔数双重校验图片/音频，以 MCP 原生 `image`/`audio` 多模态块直传 Gemini 视觉看图）；
+  - `read_file` / `read_multiple_files` 原生零依赖提取 `.docx`、`.xlsx`、`.pptx` 结构化文本（内置防 Zip Bomb 限流），并支持 `tail_lines` 大日志尾部秒读。
+- **高级代码编辑、批量操作 & 正则检索**：
+  - `edit_file` 支持 **CRLF/LF 行尾自动容错对齐**、`edits` 单文件多处原子替换与 `dry_run` Unified Diff 预览；
+  - 支持 `read_multiple_files` 批量并行读取、`get_file_info`（含流式 `SHA-256` 校验和与行数统计）、`create_directory`、`move_file`（移动/重命名/复制，完整接入快照一键撤销）、`compare_files` 双文件行级 Diff，以及 `search_files` 通配符过滤（`*.ts`）、正则搜索与上下文行展示。
 - **自动快照回滚、改动 Diff 预览 & 持久化项目记忆**：
   - 每次 `write_file` / `edit_file` / `delete_file` 均自动记录快照，支持在工作台点击 **`📝 预览`**（或在本机管理台）查看彩色行级 Diff 差异，并一键或定向撤销；
   - 内置 `read_memory` / `save_memory`（跨项目 `.data/memory.md` 与项目内 `.gemini-memory.md`），新开对话也能瞬间衔接上下文。
@@ -74,11 +80,17 @@ server.mjs (零依赖 Node.js MCP + OAuth 2.1 + 沙箱策略引擎)
 | `open_permission_panel` | 打开交互式三档权限控制与实时审批面板 |
 | `get_workspace_info` | 查看当前授权工作区、权限档位与安全限制 |
 | `list_directory` | 列出目录内容（支持递归浏览） |
-| `read_file` | 读取文本文件内容（支持按行号范围分页读取） |
+| `read_file` | 读取文本及 `.docx`/`.xlsx`/`.pptx` 文档（支持行号分页与 `tail_lines` 大日志尾部秒读） |
+| `read_multiple_files` | 单次批量读取多个文本或 Office 文件（大幅减少多轮网络往返） |
+| `read_media_file` | 读取本地图片/音频并以 MCP 原生多模态内容块返回（供 Gemini 视觉直接看截图/设计稿） |
+| `get_file_info` | 查看文件/目录元数据、行数、换行格式及流式 `SHA-256` 校验和 |
 | `write_file` | 创建、覆盖或追加写入文件（覆写前自动备份） |
-| `edit_file` | 精准局部文本替换（修改前自动备份） |
+| `edit_file` | 精准局部替换（支持 CRLF/LF 自动对齐、`edits` 多处批量替换与 `dry_run` Diff 预览） |
+| `create_directory` | 递归创建新文件夹 |
+| `move_file` | 移动、重命名或复制（`copy: true`）文件/目录（支持快照一键撤销） |
 | `delete_file` | 安全删除文件（移入 `.data/trash/` 回收站） |
-| `search_files` | 按文件名或文本内容关键词搜索目录 |
+| `compare_files` | 对比两个文本或 Office 文件的行级 Unified Diff 差异 |
+| `search_files` | 搜索文件名或代码内容（支持 `file_pattern` 通配符、`is_regex` 正则与 `context_lines` 上下文） |
 | `get_directory_tree` | 输出紧凑项目目录树（自动跳过 `node_modules`/`.git`/`.venv`/`dist` 等噪音目录） |
 | `list_snapshots` | 列出最近可回滚的文件修改/删除快照 |
 | `undo_file_change` | 一键撤销最近一次（或指定 ID）文件写入、编辑或删除操作 |
@@ -173,6 +185,12 @@ powershell -ExecutionPolicy Bypass -File .\start.ps1
   - 🔒 **Read-Only (`read_only`)**: Read-only inside workspace; writes or external paths require approval.
   - ⚖️ **Auto Workspace (`auto_workspace`, default)**: Autonomous read/write inside workspace; out-of-workspace paths and commands trigger an interactive approval card (Allow Once / Trust Directory / Deny).
   - 🔓 **Full Access (`full_access`)**: Streamlined access with hard-blocked system/credential directories always protected.
+- **Multi-Modal Vision & Zero-Dep Office Parsing**:
+  - `read_media_file` validates magic bytes and returns native MCP `image`/`audio` content blocks so Gemini Vision can inspect local screenshots and UI mockups directly.
+  - `read_file` and `read_multiple_files` natively extract structured text from `.docx`, `.xlsx`, and `.pptx` (with Zip-Bomb protection) and support `tail_lines` for large log files.
+- **Surgical Batch Editing, File Ops & Regex Grep**:
+  - `edit_file` supports automatic **CRLF/LF line-ending tolerance**, multi-hunk `edits` arrays, and `dry_run` Unified Diff previews.
+  - Includes `read_multiple_files`, `get_file_info` (with streaming `SHA-256` checksums), `create_directory`, `move_file` (move/rename/copy integrated with snapshot undo), `compare_files`, and `search_files` with glob `file_pattern`, `is_regex`, and `context_lines`.
 - **Snapshot Diff Preview, Undo & Persistent Memory**:
   - Every `write_file`, `edit_file`, and `delete_file` records an automatic snapshot; inspect line-level diffs directly via **`📝 预览`** in the workbench (or in the local admin console) and revert any change via the overlay or `undo_file_change`.
   - Built-in `read_memory` / `save_memory` (`.data/memory.md` + workspace `.gemini-memory.md`) keeps context across new Gemini chats.
@@ -191,11 +209,17 @@ powershell -ExecutionPolicy Bypass -File .\start.ps1
 | `open_permission_panel` | Opens the interactive 3-tier permission & approval control panel |
 | `get_workspace_info` | Returns workspace path, active permission mode, and safety limits |
 | `list_directory` | Lists directory entries (supports recursive listing) |
-| `read_file` | Reads text files with optional line-range slicing |
+| `read_file` | Reads UTF-8 text and `.docx`/`.xlsx`/`.pptx` documents (with line slicing & `tail_lines`) |
+| `read_multiple_files` | Reads up to 20 text/Office files in a single round-trip |
+| `read_media_file` | Reads local images/audio as native MCP multimodal blocks for Gemini Vision |
+| `get_file_info` | Returns file/directory metadata, line counts, EOL style, and `SHA-256` hash |
 | `write_file` | Creates, overwrites, or appends files (auto-backup before overwrite) |
-| `edit_file` | Performs exact targeted text replacement (auto-backup before edit) |
+| `edit_file` | Targeted replacement with CRLF/LF auto-alignment, multi-edit `edits` array & `dry_run` diff |
+| `create_directory` | Recursively creates new directories |
+| `move_file` | Moves, renames, or copies (`copy: true`) files/folders with snapshot undo support |
 | `delete_file` | Soft-deletes a file by moving it into `.data/trash/` |
-| `search_files` | Searches workspace files by filename or text content |
+| `compare_files` | Computes line-level Unified Diff between two text or Office files |
+| `search_files` | Searches by filename or content with `file_pattern` globs, `is_regex`, and `context_lines` |
 | `get_directory_tree` | Outputs a compact project tree (auto-ignoring `node_modules`, `.git`, `.venv`, `dist`) |
 | `list_snapshots` | Lists recent undoable file-change snapshots |
 | `undo_file_change` | Reverts the latest (or specified) `write_file`, `edit_file`, or `delete_file` change |
