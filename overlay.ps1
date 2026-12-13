@@ -628,6 +628,8 @@ $Script:PillHovered = $false
 $Script:AdminWindow = $null
 $Script:AdminUi = $null
 $Script:AdminLastSnap = $null
+$Script:AdminSelectedSnapId = ""
+$Script:AdminLastDiffPreview = $null
 
 function Test-AnyOverlayVisible {
   if ($Window.IsVisible) { return $true }
@@ -1777,7 +1779,10 @@ function Apply-AdminConsoleTheme([bool]$isLight) {
     $u.UrlText.Foreground = BrushFromHex("#0B57D0")
     $u.PinText.Foreground = BrushFromHex("#137333")
     $u.WsText.Foreground = BrushFromHex("#0B57D0")
-    foreach ($b in @($u.BtnRefresh, $u.BtnWeb, $u.BtnCopyUrl, $u.BtnCopyPin, $u.BtnResetPin, $u.BtnPickWs, $u.BtnOpenWs, $u.BtnRestart)) {
+    $u.DiffBox.Background = BrushFromHex("#FFFFFF")
+    $u.DiffBox.BorderBrush = BrushFromHex("#DDE3EA")
+    $u.DiffMeta.Foreground = BrushFromHex("#5F6368")
+    foreach ($b in @($u.BtnRefresh, $u.BtnWeb, $u.BtnCopyUrl, $u.BtnCopyPin, $u.BtnResetPin, $u.BtnPickWs, $u.BtnOpenWs, $u.BtnRestart, $u.BtnBackToLogs)) {
       $b.Background = BrushFromHex("#EEF3FA")
       $b.BorderBrush = BrushFromHex("#D3DCE6")
       $b.Foreground = BrushFromHex("#1F1F1F")
@@ -1804,7 +1809,10 @@ function Apply-AdminConsoleTheme([bool]$isLight) {
     $u.UrlText.Foreground = BrushFromHex("#A8C7FA")
     $u.PinText.Foreground = BrushFromHex("#81C995")
     $u.WsText.Foreground = BrushFromHex("#A8C7FA")
-    foreach ($b in @($u.BtnRefresh, $u.BtnWeb, $u.BtnCopyUrl, $u.BtnCopyPin, $u.BtnResetPin, $u.BtnPickWs, $u.BtnOpenWs, $u.BtnRestart)) {
+    $u.DiffBox.Background = BrushFromHex("#101113")
+    $u.DiffBox.BorderBrush = BrushFromHex("#2A2D30")
+    $u.DiffMeta.Foreground = BrushFromHex("#9AA0A6")
+    foreach ($b in @($u.BtnRefresh, $u.BtnWeb, $u.BtnCopyUrl, $u.BtnCopyPin, $u.BtnResetPin, $u.BtnPickWs, $u.BtnOpenWs, $u.BtnRestart, $u.BtnBackToLogs)) {
       $b.Background = BrushFromHex("#282A2C")
       $b.BorderBrush = BrushFromHex("#444746")
       $b.Foreground = BrushFromHex("#E3E3E3")
@@ -1812,6 +1820,90 @@ function Apply-AdminConsoleTheme([bool]$isLight) {
     $u.BtnClose.Foreground = BrushFromHex("#9AA0A6")
   }
   $u.Card.BorderBrush = Get-ActiveFlowBrush
+}
+
+function Render-AdminDiffView($preview) {
+  if (-not $Script:AdminUi) { return }
+  $u = $Script:AdminUi
+  $isLight = $Script:IsLightTheme
+  $Script:AdminLastDiffPreview = $preview
+  $u.DiffLines.Children.Clear()
+
+  if (-not $preview -or $preview.empty) {
+    $u.LogTitle.Text = "📝 文件修改详情"
+    $u.DiffMeta.Text = if ($preview -and $preview.message) { [string]$preview.message } else { "该快照暂无可展示的文本差异" }
+  } else {
+    $u.LogTitle.Text = "📝 $($preview.displayPath)"
+    $notePart = if ($preview.note) { " · $($preview.note)" } else { "" }
+    $truncPart = if ($preview.truncated) { " (前160行)" } else { "" }
+    $u.DiffMeta.Text = "$($preview.summaryText)${notePart}${truncPart}"
+    $monoFont = New-Object System.Windows.Media.FontFamily("Consolas, Cascadia Mono")
+    $lines = @($preview.lines)
+    if ($lines.Count -eq 0) {
+      $tb = New-Object System.Windows.Controls.TextBlock
+      $tb.Text = "(文件内容无文本差异)"
+      $tb.FontFamily = $monoFont; $tb.FontSize = 10.5; $tb.Margin = New-Object System.Windows.Thickness(4, 3, 4, 3)
+      $tb.Foreground = BrushFromHex($(if ($isLight) { "#5F6368" } else { "#8E918F" }))
+      [void]$u.DiffLines.Children.Add($tb)
+    } else {
+      foreach ($ln in $lines) {
+        $rb = New-Object System.Windows.Controls.Border
+        $rb.Padding = New-Object System.Windows.Thickness(5, 1, 5, 1)
+        $rb.CornerRadius = New-Object System.Windows.CornerRadius(3)
+        $tb = New-Object System.Windows.Controls.TextBlock
+        $tb.FontFamily = $monoFont; $tb.FontSize = 10.5
+        $lt = [string]$ln.type
+        $prefix = ""
+        if ($lt -eq "add") {
+          $prefix = "+ "
+          $rb.Background = BrushFromHex($(if ($isLight) { "#E6F4EA" } else { "#173324" }))
+          $tb.Foreground = BrushFromHex($(if ($isLight) { "#137333" } else { "#81C995" }))
+        } elseif ($lt -eq "del") {
+          $prefix = "- "
+          $rb.Background = BrushFromHex($(if ($isLight) { "#FCE8E6" } else { "#3A1F21" }))
+          $tb.Foreground = BrushFromHex($(if ($isLight) { "#B3261E" } else { "#F28B82" }))
+        } elseif ($lt -eq "hunk") {
+          $rb.Background = BrushFromHex($(if ($isLight) { "#E8F0FE" } else { "#1B293E" }))
+          $tb.Foreground = BrushFromHex($(if ($isLight) { "#0B57D0" } else { "#A8C7FA" }))
+        } else {
+          $prefix = "  "
+          $tb.Foreground = BrushFromHex($(if ($isLight) { "#3C4043" } else { "#C4C7C5" }))
+        }
+        $tb.Text = "$prefix$([string]$ln.text)"
+        $rb.Child = $tb
+        [void]$u.DiffLines.Children.Add($rb)
+      }
+    }
+  }
+
+  $u.LogScroll.Visibility = [System.Windows.Visibility]::Collapsed
+  $u.DiffContainer.Visibility = [System.Windows.Visibility]::Visible
+  $u.BtnBackToLogs.Visibility = [System.Windows.Visibility]::Visible
+}
+
+function Show-AdminSnapshotDiff([string]$snapId) {
+  if ([string]::IsNullOrWhiteSpace($snapId)) { return }
+  $Script:AdminSelectedSnapId = $snapId
+  $res = Send-OverlayDecision @{ action = "preview_snapshot"; snapshot_id = $snapId }
+  if ($res -and $res.ok -and $res.preview) {
+    if ($res.snapshot) { Render-AdminConsoleData $res.snapshot }
+    Render-AdminDiffView $res.preview
+    Set-AdminToast "📝 正在查看快照修改详情"
+  } elseif ($res -and $res.error) {
+    Set-AdminToast "❌ $($res.error)"
+  }
+}
+
+function Show-AdminLogsView {
+  if (-not $Script:AdminUi) { return }
+  $u = $Script:AdminUi
+  $Script:AdminSelectedSnapId = ""
+  $Script:AdminLastDiffPreview = $null
+  $u.LogTitle.Text = "📜 最近审计操作日志"
+  $u.DiffContainer.Visibility = [System.Windows.Visibility]::Collapsed
+  $u.BtnBackToLogs.Visibility = [System.Windows.Visibility]::Collapsed
+  $u.LogScroll.Visibility = [System.Windows.Visibility]::Visible
+  if ($Script:AdminLastSnap) { Render-AdminConsoleData $Script:AdminLastSnap }
 }
 
 function Set-AdminToast([string]$msg) {
@@ -1956,7 +2048,7 @@ function Render-AdminConsoleData($snap) {
     }
   }
 
-  # 最近可回滚文件快照列表
+  # 最近可回滚文件快照列表（点击任意行可直接在右栏预览红绿 Diff 修改详情）
   $u.SnapList.Children.Clear()
   $snaps = if ($snap.recentSnapshots) { @($snap.recentSnapshots) } else { @() }
   if ($snaps.Count -eq 0) {
@@ -1966,9 +2058,34 @@ function Render-AdminConsoleData($snap) {
     $emptyS.Foreground = BrushFromHex($(if ($isLight) { "#5F6368" } else { "#8E918F" }))
     [void]$u.SnapList.Children.Add($emptyS)
   } else {
-    foreach ($s in ($snaps | Select-Object -First 12)) {
+    foreach ($s in ($snaps | Select-Object -First 15)) {
+      $sid = [string]$s.id
+      $isSelected = ($Script:AdminSelectedSnapId -ne "" -and $Script:AdminSelectedSnapId -eq $sid)
+
+      $itemBorder = New-Object System.Windows.Controls.Border
+      $itemBorder.CornerRadius = New-Object System.Windows.CornerRadius(8)
+      $itemBorder.Padding = New-Object System.Windows.Thickness(7, 4, 6, 4)
+      $itemBorder.Margin = New-Object System.Windows.Thickness(0, 0, 4, 4)
+      $itemBorder.BorderThickness = New-Object System.Windows.Thickness(1)
+      $itemBorder.Cursor = [System.Windows.Input.Cursors]::Hand
+      $itemBorder.Tag = $sid
+      $itemBorder.ToolTip = "点击在右侧查看本次修改的红绿 Diff 详情`n$($s.time)`n$($s.displayPath)"
+
+      if ($isSelected) {
+        $itemBorder.Background = BrushFromHex($(if ($isLight) { "#E8F0FE" } else { "#1B293E" }))
+        $itemBorder.BorderBrush = BrushFromHex($(if ($isLight) { "#A8C7FA" } else { "#4C8DF6" }))
+      } else {
+        $itemBorder.Background = BrushFromHex($(if ($isLight) { "#FFFFFF" } else { "#1B1D20" }))
+        $itemBorder.BorderBrush = BrushFromHex($(if ($isLight) { "#E6EBF2" } else { "#2A2D30" }))
+      }
+
+      $itemBorder.Add_MouseLeftButtonUp({
+        param($sender, $e)
+        $clickedId = [string]$sender.Tag
+        if ($clickedId) { Show-AdminSnapshotDiff $clickedId }
+      })
+
       $row = New-Object System.Windows.Controls.Grid
-      $row.Margin = New-Object System.Windows.Thickness(0, 0, 0, 5)
       $c0 = New-Object System.Windows.Controls.ColumnDefinition; $c0.Width = [System.Windows.GridLength]::new(1, [System.Windows.GridUnitType]::Star)
       $c1 = New-Object System.Windows.Controls.ColumnDefinition; $c1.Width = [System.Windows.GridLength]::Auto
       $row.ColumnDefinitions.Add($c0); $row.ColumnDefinitions.Add($c1)
@@ -1980,9 +2097,10 @@ function Render-AdminConsoleData($snap) {
       $info.FontSize = 10.5
       $info.TextTrimming = [System.Windows.TextTrimming]::CharacterEllipsis
       $info.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
-      $info.ToolTip = "$($s.time)`n$($s.displayPath)"
       $info.Foreground = if ($s.reverted) {
         BrushFromHex($(if ($isLight) { "#8E918F" } else { "#6E7175" }))
+      } elseif ($isSelected) {
+        BrushFromHex($(if ($isLight) { "#0B57D0" } else { "#C2E7FF" }))
       } else {
         BrushFromHex($(if ($isLight) { "#1F1F1F" } else { "#E3E3E3" }))
       }
@@ -2001,13 +2119,17 @@ function Render-AdminConsoleData($snap) {
         $uBtn.Background = BrushFromHex($(if ($isLight) { "#E8F0FE" } else { "#282A2C" }))
         $uBtn.Foreground = BrushFromHex($(if ($isLight) { "#0B57D0" } else { "#A8C7FA" }))
         $uBtn.BorderThickness = New-Object System.Windows.Thickness(0)
-        $uBtn.Tag = [string]$s.id
+        $uBtn.Tag = $sid
         $uBtn.Add_Click({
           param($sender, $e)
+          $e.Handled = $true
           $res = Send-OverlayDecision @{ action = "undo_snapshot"; snapshot_id = [string]$sender.Tag }
           if ($res -and $res.ok -and $res.snapshot) {
             Render-Snapshot $res.snapshot
             Render-AdminConsoleData $res.snapshot
+            if ($Script:AdminSelectedSnapId -eq [string]$sender.Tag) {
+              Show-AdminSnapshotDiff $Script:AdminSelectedSnapId
+            }
             Set-AdminToast "✅ 已撤销选中快照"
           } elseif ($res -and $res.error) {
             Set-AdminToast "❌ $($res.error)"
@@ -2016,7 +2138,8 @@ function Render-AdminConsoleData($snap) {
         [System.Windows.Controls.Grid]::SetColumn($uBtn, 1)
         [void]$row.Children.Add($uBtn)
       }
-      [void]$u.SnapList.Children.Add($row)
+      $itemBorder.Child = $row
+      [void]$u.SnapList.Children.Add($itemBorder)
     }
   }
 
@@ -2204,8 +2327,8 @@ function Open-NativeAdminConsole {
               <RowDefinition Height="Auto" />
               <RowDefinition Height="*" />
             </Grid.RowDefinitions>
-            <TextBlock Name="AdminSnapTitle" Grid.Row="0" Text="↩ 最近文件修改快照（支持单项撤销）" FontSize="12" FontWeight="SemiBold" Margin="0,0,0,7" />
-            <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+            <TextBlock Name="AdminSnapTitle" Grid.Row="0" Text="↩ 最近文件修改快照（点击任意行预览 Diff）" FontSize="12" FontWeight="SemiBold" Margin="0,0,0,7" />
+            <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Focusable="False" FocusVisualStyle="{x:Null}">
               <StackPanel Name="AdminSnapList" />
             </ScrollViewer>
           </Grid>
@@ -2217,10 +2340,29 @@ function Open-NativeAdminConsole {
               <RowDefinition Height="Auto" />
               <RowDefinition Height="*" />
             </Grid.RowDefinitions>
-            <TextBlock Name="AdminLogTitle" Grid.Row="0" Text="📜 最近审计操作日志" FontSize="12" FontWeight="SemiBold" Margin="0,0,0,7" />
-            <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+            <Grid Grid.Row="0" Margin="0,0,0,7">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+              </Grid.ColumnDefinitions>
+              <TextBlock Name="AdminLogTitle" Grid.Column="0" Text="📜 最近审计操作日志" FontSize="12" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+              <Button Name="AdminBtnBackToLogs" Grid.Column="1" Content="📜 返回日志" Padding="7,2" FontSize="10" BorderThickness="1" Cursor="Hand" Visibility="Collapsed" />
+            </Grid>
+            <ScrollViewer Name="AdminLogScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto" Focusable="False" FocusVisualStyle="{x:Null}">
               <StackPanel Name="AdminLogList" />
             </ScrollViewer>
+            <Grid Name="AdminDiffContainer" Grid.Row="1" Visibility="Collapsed">
+              <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+              </Grid.RowDefinitions>
+              <TextBlock Name="AdminDiffMeta" Grid.Row="0" Text="" FontSize="10.5" Margin="0,0,0,5" TextTrimming="CharacterEllipsis" />
+              <Border Name="AdminDiffBox" Grid.Row="1" CornerRadius="8" BorderThickness="1" Padding="6,4">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" Focusable="False" FocusVisualStyle="{x:Null}">
+                  <StackPanel Name="AdminDiffLines" />
+                </ScrollViewer>
+              </Border>
+            </Grid>
           </Grid>
         </Border>
       </Grid>
@@ -2281,17 +2423,24 @@ function Open-NativeAdminConsole {
       SnapList = $aw.FindName("AdminSnapList")
       LogPanel = $aw.FindName("AdminLogPanel")
       LogTitle = $aw.FindName("AdminLogTitle")
+      LogScroll = $aw.FindName("AdminLogScroll")
       LogList = $aw.FindName("AdminLogList")
+      BtnBackToLogs = $aw.FindName("AdminBtnBackToLogs")
+      DiffContainer = $aw.FindName("AdminDiffContainer")
+      DiffMeta = $aw.FindName("AdminDiffMeta")
+      DiffBox = $aw.FindName("AdminDiffBox")
+      DiffLines = $aw.FindName("AdminDiffLines")
       FooterStatus = $aw.FindName("AdminFooterStatus")
       FooterToast = $aw.FindName("AdminFooterToast")
       BtnRestart = $aw.FindName("AdminBtnRestart")
     }
     $Script:AdminUi = $u
 
-    foreach ($b in @($u.BtnRefresh, $u.BtnWeb, $u.BtnCopyUrl, $u.BtnCopyPin, $u.BtnResetPin, $u.BtnPickWs, $u.BtnOpenWs, $u.BtnRestart, $u.ModeReadOnly, $u.ModeAutoWs, $u.ModeFullAccess)) {
+    foreach ($b in @($u.BtnRefresh, $u.BtnWeb, $u.BtnCopyUrl, $u.BtnCopyPin, $u.BtnResetPin, $u.BtnPickWs, $u.BtnOpenWs, $u.BtnRestart, $u.BtnBackToLogs, $u.ModeReadOnly, $u.ModeAutoWs, $u.ModeFullAccess)) {
       $b.Template = $MiniBtnTemplate
       $b.FocusVisualStyle = $null
     }
+    $u.BtnBackToLogs.Add_Click({ Show-AdminLogsView })
     $u.BtnClose.Template = $CloseBtnTemplate
     $u.BtnClose.FocusVisualStyle = $null
 
