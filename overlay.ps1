@@ -321,7 +321,7 @@ public class GeminiWindowLocator {
             <Button Name="BtnSwitchWs" Margin="0,0,5,0" Padding="8,2.5" Background="#282A2C" Foreground="#E3E3E3" BorderBrush="#444746" BorderThickness="1" FontSize="10.5" Cursor="Hand" ToolTip="免终端直接选择并热切换默认工作区目录" Content="📂 切目录" />
             <Button Name="BtnPreview" Margin="0,0,5,0" Padding="8,2.5" Background="#282A2C" Foreground="#C4C7C5" BorderBrush="#444746" BorderThickness="1" FontSize="10.5" Cursor="Hand" ToolTip="预览 AI 最近修改/删除的文件内容差异 (Diff)" Content="📝 预览" />
             <Button Name="BtnUndo" Margin="0,0,5,0" Padding="8,2.5" Background="#282A2C" Foreground="#C4C7C5" BorderBrush="#444746" BorderThickness="1" FontSize="10.5" Cursor="Hand" ToolTip="一键撤销最近一次 AI 文件修改或删除" Content="↩ 撤销" />
-            <Button Name="BtnOpenAdmin" Margin="0,0,5,0" Padding="8,2.5" Background="#282A2C" Foreground="#C4C7C5" BorderBrush="#444746" BorderThickness="1" FontSize="10.5" Cursor="Hand" ToolTip="在浏览器打开本机安全管理台" Content="🌐 管理台" />
+            <Button Name="BtnOpenAdmin" Margin="0,0,5,0" Padding="8,2.5" Background="#282A2C" Foreground="#C4C7C5" BorderBrush="#444746" BorderThickness="1" FontSize="10.5" Cursor="Hand" ToolTip="弹出原生本地安全管理台桌面窗口" Content="🎛 控制台" />
             <Button Name="BtnRestart" Margin="0,0,5,0" Padding="7,2.5" Background="#282A2C" Foreground="#C4C7C5" BorderBrush="#444746" BorderThickness="1" FontSize="10.5" Cursor="Hand" ToolTip="后台静默重启 MCP 服务" Content="🔄" />
             <Button Name="BtnStop" Margin="0,0,4,0" Padding="7,2.5" Background="#3A2424" Foreground="#F2B8B5" BorderBrush="#5C3232" BorderThickness="1" FontSize="10.5" Cursor="Hand" ToolTip="彻底停止 MCP 后台服务与公网转发并退出药丸" Content="⏻" />
             <Button Name="CloseBtn" Content="✕" Width="22" Height="22"
@@ -625,6 +625,15 @@ function Get-ActiveFlowBrush {
 
 $Script:RecentWorkspaces = @()
 $Script:PillHovered = $false
+$Script:AdminWindow = $null
+$Script:AdminUi = $null
+$Script:AdminLastSnap = $null
+
+function Test-AnyOverlayVisible {
+  if ($Window.IsVisible) { return $true }
+  if ($null -ne $Script:AdminWindow -and $Script:AdminWindow.IsVisible) { return $true }
+  return $false
+}
 
 function Start-FadeInWindow([int]$durationMs = 135) {
   try {
@@ -927,6 +936,10 @@ function Apply-Theme([bool]$isLight) {
   Update-ModeHighlight $Script:LastMode $Script:HasPending
   if ($Script:LastPreviewData) { Render-DiffPreview $Script:LastPreviewData }
   Render-RecentWorkspaces
+  if ($Script:AdminWindow -and $Script:AdminWindow.IsVisible) {
+    Apply-AdminConsoleTheme $isLight
+    if ($Script:AdminLastSnap) { Render-AdminConsoleData $Script:AdminLastSnap }
+  }
 }
 
 function Update-ModeHighlight([string]$mode, [bool]$hasPending) {
@@ -988,7 +1001,7 @@ function Update-ModeHighlight([string]$mode, [bool]$hasPending) {
     $OuterCard.BorderBrush = BrushFromHex($borderHex)
     $PillCard.BorderBrush = BrushFromHex($borderHex)
   } else {
-    # NS2 常驻流光边框：正常空闲=清透彩虹慢流，AI 干活中=高能蓝紫快流（引用判重防闪烁）
+    # NS2 常驻流光边框：正常空闲=淡雅彩虹慢流，AI 干活中=高能蓝紫快流（引用判重防闪烁）
     $flowBrush = Get-ActiveFlowBrush
     if (-not [object]::ReferenceEquals($OuterCard.BorderBrush, $flowBrush)) {
       $OuterCard.BorderBrush = $flowBrush
@@ -996,7 +1009,10 @@ function Update-ModeHighlight([string]$mode, [bool]$hasPending) {
     if (-not [object]::ReferenceEquals($PillCard.BorderBrush, $flowBrush)) {
       $PillCard.BorderBrush = $flowBrush
     }
-    Sync-FlowAnimation $Window.IsVisible ($Script:ActiveTasks.Count -gt 0)
+    if ($Script:AdminUi -and $Script:AdminUi.Card -and (-not [object]::ReferenceEquals($Script:AdminUi.Card.BorderBrush, $flowBrush))) {
+      $Script:AdminUi.Card.BorderBrush = $flowBrush
+    }
+    Sync-FlowAnimation (Test-AnyOverlayVisible) ($Script:ActiveTasks.Count -gt 0)
   }
 }
 
@@ -1406,6 +1422,9 @@ function Render-Snapshot($snap) {
 
   Update-ActivityDisplay
   Update-SectionLayout
+  if ($Script:AdminWindow -and $Script:AdminWindow.IsVisible) {
+    Render-AdminConsoleData $snap
+  }
 }
 
 function Render-DiffPreview($preview) {
@@ -1555,8 +1574,8 @@ function Collapse-ToPill {
     Start-FadeInWindow 120
     Sync-FlowAnimation $true ($Script:ActiveTasks.Count -gt 0)
   } else {
-    Sync-FlowAnimation $false $false
     $Window.Hide()
+    Sync-FlowAnimation (Test-AnyOverlayVisible) ($Script:ActiveTasks.Count -gt 0)
   }
 }
 
@@ -1731,9 +1750,666 @@ $BtnUndo.Add_Click({
   }
 })
 
-# 打开本机安全管理台
+# ============================================================
+# 原生独立本地安全管理台桌面窗口（零浏览器跳转，同步深浅色与 NS2 流光细边）
+# ============================================================
+function Apply-AdminConsoleTheme([bool]$isLight) {
+  if (-not $Script:AdminUi) { return }
+  $u = $Script:AdminUi
+  if ($isLight) {
+    $u.Card.Background = BrushFromHex("#FAFFFFFF")
+    if ($u.Shadow) { $u.Shadow.Opacity = 0.22; $u.Shadow.BlurRadius = 24 }
+    $u.Title.Foreground = BrushFromHex("#1F1F1F")
+    $u.SubTitle.Foreground = BrushFromHex("#5F6368")
+    $u.FooterStatus.Foreground = BrushFromHex("#5F6368")
+    $u.FooterToast.Foreground = BrushFromHex("#137333")
+    foreach ($p in @($u.AuthPanel, $u.ModePanel, $u.WsPanel, $u.TrustPanel, $u.SnapPanel, $u.LogPanel)) {
+      $p.Background = BrushFromHex("#F4F7FB")
+      $p.BorderBrush = BrushFromHex("#E1E6EE")
+    }
+    foreach ($h in @($u.AuthTitle, $u.ModeTitle, $u.WsTitle, $u.TrustTitle, $u.SnapTitle, $u.LogTitle)) {
+      $h.Foreground = BrushFromHex("#1F1F1F")
+    }
+    foreach ($box in @($u.UrlBox, $u.PinBox, $u.WsBox)) {
+      $box.Background = BrushFromHex("#FFFFFF")
+      $box.BorderBrush = BrushFromHex("#D3DCE6")
+    }
+    $u.UrlText.Foreground = BrushFromHex("#0B57D0")
+    $u.PinText.Foreground = BrushFromHex("#137333")
+    $u.WsText.Foreground = BrushFromHex("#0B57D0")
+    foreach ($b in @($u.BtnRefresh, $u.BtnWeb, $u.BtnCopyUrl, $u.BtnCopyPin, $u.BtnResetPin, $u.BtnPickWs, $u.BtnOpenWs, $u.BtnRestart)) {
+      $b.Background = BrushFromHex("#EEF3FA")
+      $b.BorderBrush = BrushFromHex("#D3DCE6")
+      $b.Foreground = BrushFromHex("#1F1F1F")
+    }
+    $u.BtnClose.Foreground = BrushFromHex("#5F6368")
+  } else {
+    $u.Card.Background = BrushFromHex("#FA1B1C1E")
+    if ($u.Shadow) { $u.Shadow.Opacity = 0.55; $u.Shadow.BlurRadius = 28 }
+    $u.Title.Foreground = BrushFromHex("#E8EAED")
+    $u.SubTitle.Foreground = BrushFromHex("#9AA0A6")
+    $u.FooterStatus.Foreground = BrushFromHex("#9AA0A6")
+    $u.FooterToast.Foreground = BrushFromHex("#81C995")
+    foreach ($p in @($u.AuthPanel, $u.ModePanel, $u.WsPanel, $u.TrustPanel, $u.SnapPanel, $u.LogPanel)) {
+      $p.Background = BrushFromHex("#131416")
+      $p.BorderBrush = BrushFromHex("#2A2D30")
+    }
+    foreach ($h in @($u.AuthTitle, $u.ModeTitle, $u.WsTitle, $u.TrustTitle, $u.SnapTitle, $u.LogTitle)) {
+      $h.Foreground = BrushFromHex("#E3E3E3")
+    }
+    foreach ($box in @($u.UrlBox, $u.PinBox, $u.WsBox)) {
+      $box.Background = BrushFromHex("#1E1F22")
+      $box.BorderBrush = BrushFromHex("#33363A")
+    }
+    $u.UrlText.Foreground = BrushFromHex("#A8C7FA")
+    $u.PinText.Foreground = BrushFromHex("#81C995")
+    $u.WsText.Foreground = BrushFromHex("#A8C7FA")
+    foreach ($b in @($u.BtnRefresh, $u.BtnWeb, $u.BtnCopyUrl, $u.BtnCopyPin, $u.BtnResetPin, $u.BtnPickWs, $u.BtnOpenWs, $u.BtnRestart)) {
+      $b.Background = BrushFromHex("#282A2C")
+      $b.BorderBrush = BrushFromHex("#444746")
+      $b.Foreground = BrushFromHex("#E3E3E3")
+    }
+    $u.BtnClose.Foreground = BrushFromHex("#9AA0A6")
+  }
+  $u.Card.BorderBrush = Get-ActiveFlowBrush
+}
+
+function Set-AdminToast([string]$msg) {
+  if ($Script:AdminUi -and $Script:AdminUi.FooterToast) {
+    $Script:AdminUi.FooterToast.Text = $msg
+  }
+}
+
+function Render-AdminConsoleData($snap) {
+  if (-not $Script:AdminUi -or -not $snap) { return }
+  $u = $Script:AdminUi
+  $isLight = $Script:IsLightTheme
+
+  if ($snap.localAuthInfo) {
+    $Script:AdminLastSnap = $snap
+    $u.UrlText.Text = [string]$snap.localAuthInfo.publicMcpUrl
+    $pinVal = [string]$snap.localAuthInfo.activePin
+    if ($snap.localAuthInfo.pinLocked) {
+      $u.PinText.Text = "$pinVal (已锁定，请刷新)"
+    } else {
+      $u.PinText.Text = $pinVal
+    }
+  }
+  if ($snap.workspaceDir) {
+    $u.WsText.Text = [string]$snap.workspaceDir
+  }
+
+  # 模式按钮高亮
+  $mode = [string]$snap.permissionMode
+  $idleBg = BrushFromHex($(if ($isLight) { "#FFFFFF" } else { "#1E1F22" }))
+  $idleBd = BrushFromHex($(if ($isLight) { "#D3DCE6" } else { "#33363A" }))
+  $idleFg = BrushFromHex($(if ($isLight) { "#3C4043" } else { "#C4C7C5" }))
+  foreach ($mb in @($u.ModeReadOnly, $u.ModeAutoWs, $u.ModeFullAccess)) {
+    $mb.Background = $idleBg; $mb.BorderBrush = $idleBd; $mb.Foreground = $idleFg
+  }
+  if ($mode -eq "read_only") {
+    $u.ModeReadOnly.Background = BrushFromHex($(if ($isLight) { "#D3E3FD" } else { "#004A77" }))
+    $u.ModeReadOnly.BorderBrush = BrushFromHex($(if ($isLight) { "#A8C7FA" } else { "#4C8DF6" }))
+    $u.ModeReadOnly.Foreground = BrushFromHex($(if ($isLight) { "#041E49" } else { "#C2E7FF" }))
+  } elseif ($mode -eq "full_access") {
+    $u.ModeFullAccess.Background = BrushFromHex($(if ($isLight) { "#FEF7E0" } else { "#3F2E00" }))
+    $u.ModeFullAccess.BorderBrush = BrushFromHex($(if ($isLight) { "#F9AB00" } else { "#F59E0B" }))
+    $u.ModeFullAccess.Foreground = BrushFromHex($(if ($isLight) { "#7A4F01" } else { "#FDD663" }))
+  } else {
+    $u.ModeAutoWs.Background = BrushFromHex($(if ($isLight) { "#D3E3FD" } else { "#004A77" }))
+    $u.ModeAutoWs.BorderBrush = BrushFromHex($(if ($isLight) { "#A8C7FA" } else { "#4C8DF6" }))
+    $u.ModeAutoWs.Foreground = BrushFromHex($(if ($isLight) { "#041E49" } else { "#C2E7FF" }))
+  }
+
+  # 常用工作区快捷胶囊
+  $u.RecentWsWrap.Children.Clear()
+  $rwList = if ($snap.recentWorkspaces) { @($snap.recentWorkspaces) } else { @() }
+  foreach ($dPath in $rwList) {
+    $p = [string]$dPath
+    if ([string]::IsNullOrWhiteSpace($p)) { continue }
+    $isCur = $p.Equals([string]$snap.workspaceDir, [System.StringComparison]::OrdinalIgnoreCase)
+    $leaf = Split-Path -Leaf $p
+    if ([string]::IsNullOrWhiteSpace($leaf)) { $leaf = $p }
+    $chip = New-Object System.Windows.Controls.Button
+    $chip.Template = $WsChipTemplate
+    $chip.FocusVisualStyle = $null
+    $chip.Cursor = [System.Windows.Input.Cursors]::Hand
+    $chip.Margin = New-Object System.Windows.Thickness(0, 0, 6, 4)
+    $chip.Padding = New-Object System.Windows.Thickness(8, 2.5, 8, 2.5)
+    $chip.FontSize = 10.5
+    $chip.BorderThickness = New-Object System.Windows.Thickness(1)
+    $chip.Tag = $p
+    if ($isCur) {
+      $chip.Content = "● $leaf"
+      $chip.Background = BrushFromHex($(if ($isLight) { "#D3E3FD" } else { "#004A77" }))
+      $chip.BorderBrush = BrushFromHex($(if ($isLight) { "#A8C7FA" } else { "#4C8DF6" }))
+      $chip.Foreground = BrushFromHex($(if ($isLight) { "#041E49" } else { "#C2E7FF" }))
+    } else {
+      $chip.Content = $leaf
+      $chip.Background = $idleBg; $chip.BorderBrush = $idleBd; $chip.Foreground = $idleFg
+      $chip.ToolTip = "点击秒切工作区：$p"
+      $chip.Add_Click({
+        param($sender, $e)
+        $res = Send-OverlayDecision @{ action = "set_workspace"; dir = [string]$sender.Tag }
+        if ($res -and $res.ok -and $res.snapshot) {
+          Render-Snapshot $res.snapshot
+          Render-AdminConsoleData $res.snapshot
+          Set-AdminToast "✅ 已切换工作区"
+        }
+      })
+    }
+    [void]$u.RecentWsWrap.Children.Add($chip)
+  }
+
+  # 已信任外部目录列表
+  $u.TrustList.Children.Clear()
+  $tDirs = if ($snap.trustedDirs) { @($snap.trustedDirs) } else { @() }
+  if ($tDirs.Count -eq 0) {
+    $empty = New-Object System.Windows.Controls.TextBlock
+    $empty.Text = "暂无额外信任的外部目录（仅主工作区内免批）"
+    $empty.FontSize = 11
+    $empty.Foreground = BrushFromHex($(if ($isLight) { "#5F6368" } else { "#8E918F" }))
+    [void]$u.TrustList.Children.Add($empty)
+  } else {
+    foreach ($td in $tDirs) {
+      $tdPath = [string]$td.path
+      $row = New-Object System.Windows.Controls.Grid
+      $row.Margin = New-Object System.Windows.Thickness(0, 0, 0, 4)
+      $c0 = New-Object System.Windows.Controls.ColumnDefinition; $c0.Width = [System.Windows.GridLength]::new(1, [System.Windows.GridUnitType]::Star)
+      $c1 = New-Object System.Windows.Controls.ColumnDefinition; $c1.Width = [System.Windows.GridLength]::Auto
+      $row.ColumnDefinitions.Add($c0); $row.ColumnDefinitions.Add($c1)
+
+      $tb = New-Object System.Windows.Controls.TextBlock
+      $tb.Text = $tdPath
+      $tb.FontFamily = New-Object System.Windows.Media.FontFamily("Consolas, Cascadia Mono")
+      $tb.FontSize = 11
+      $tb.TextTrimming = [System.Windows.TextTrimming]::CharacterEllipsis
+      $tb.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+      $tb.Foreground = BrushFromHex($(if ($isLight) { "#1F1F1F" } else { "#E3E3E3" }))
+      [System.Windows.Controls.Grid]::SetColumn($tb, 0)
+      [void]$row.Children.Add($tb)
+
+      $rmBtn = New-Object System.Windows.Controls.Button
+      $rmBtn.Template = $WsChipTemplate
+      $rmBtn.FocusVisualStyle = $null
+      $rmBtn.Content = "移除"
+      $rmBtn.FontSize = 10
+      $rmBtn.Padding = New-Object System.Windows.Thickness(7, 1.5, 7, 1.5)
+      $rmBtn.Margin = New-Object System.Windows.Thickness(8, 0, 0, 0)
+      $rmBtn.Cursor = [System.Windows.Input.Cursors]::Hand
+      $rmBtn.Background = BrushFromHex($(if ($isLight) { "#FCE8E6" } else { "#3C2525" }))
+      $rmBtn.Foreground = BrushFromHex($(if ($isLight) { "#B3261E" } else { "#F2B8B5" }))
+      $rmBtn.BorderThickness = New-Object System.Windows.Thickness(0)
+      $rmBtn.Tag = $tdPath
+      $rmBtn.Add_Click({
+        param($sender, $e)
+        $res = Send-OverlayDecision @{ action = "revoke_trusted_dir"; dir = [string]$sender.Tag }
+        if ($res -and $res.ok -and $res.snapshot) {
+          Render-Snapshot $res.snapshot
+          Render-AdminConsoleData $res.snapshot
+          Set-AdminToast "✅ 已移除信任目录"
+        }
+      })
+      [System.Windows.Controls.Grid]::SetColumn($rmBtn, 1)
+      [void]$row.Children.Add($rmBtn)
+      [void]$u.TrustList.Children.Add($row)
+    }
+  }
+
+  # 最近可回滚文件快照列表
+  $u.SnapList.Children.Clear()
+  $snaps = if ($snap.recentSnapshots) { @($snap.recentSnapshots) } else { @() }
+  if ($snaps.Count -eq 0) {
+    $emptyS = New-Object System.Windows.Controls.TextBlock
+    $emptyS.Text = "暂无文件修改快照记录"
+    $emptyS.FontSize = 11
+    $emptyS.Foreground = BrushFromHex($(if ($isLight) { "#5F6368" } else { "#8E918F" }))
+    [void]$u.SnapList.Children.Add($emptyS)
+  } else {
+    foreach ($s in ($snaps | Select-Object -First 12)) {
+      $row = New-Object System.Windows.Controls.Grid
+      $row.Margin = New-Object System.Windows.Thickness(0, 0, 0, 5)
+      $c0 = New-Object System.Windows.Controls.ColumnDefinition; $c0.Width = [System.Windows.GridLength]::new(1, [System.Windows.GridUnitType]::Star)
+      $c1 = New-Object System.Windows.Controls.ColumnDefinition; $c1.Width = [System.Windows.GridLength]::Auto
+      $row.ColumnDefinitions.Add($c0); $row.ColumnDefinitions.Add($c1)
+
+      $info = New-Object System.Windows.Controls.TextBlock
+      $tagTxt = if ($s.reverted) { "[已撤销] " } else { "" }
+      $info.Text = "$tagTxt$($s.tool) · $($s.displayPath)"
+      $info.FontFamily = New-Object System.Windows.Media.FontFamily("Consolas, Cascadia Mono")
+      $info.FontSize = 10.5
+      $info.TextTrimming = [System.Windows.TextTrimming]::CharacterEllipsis
+      $info.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+      $info.ToolTip = "$($s.time)`n$($s.displayPath)"
+      $info.Foreground = if ($s.reverted) {
+        BrushFromHex($(if ($isLight) { "#8E918F" } else { "#6E7175" }))
+      } else {
+        BrushFromHex($(if ($isLight) { "#1F1F1F" } else { "#E3E3E3" }))
+      }
+      [System.Windows.Controls.Grid]::SetColumn($info, 0)
+      [void]$row.Children.Add($info)
+
+      if (-not $s.reverted) {
+        $uBtn = New-Object System.Windows.Controls.Button
+        $uBtn.Template = $WsChipTemplate
+        $uBtn.FocusVisualStyle = $null
+        $uBtn.Content = "↩ 撤销"
+        $uBtn.FontSize = 10
+        $uBtn.Padding = New-Object System.Windows.Thickness(6, 1.5, 6, 1.5)
+        $uBtn.Margin = New-Object System.Windows.Thickness(6, 0, 0, 0)
+        $uBtn.Cursor = [System.Windows.Input.Cursors]::Hand
+        $uBtn.Background = BrushFromHex($(if ($isLight) { "#E8F0FE" } else { "#282A2C" }))
+        $uBtn.Foreground = BrushFromHex($(if ($isLight) { "#0B57D0" } else { "#A8C7FA" }))
+        $uBtn.BorderThickness = New-Object System.Windows.Thickness(0)
+        $uBtn.Tag = [string]$s.id
+        $uBtn.Add_Click({
+          param($sender, $e)
+          $res = Send-OverlayDecision @{ action = "undo_snapshot"; snapshot_id = [string]$sender.Tag }
+          if ($res -and $res.ok -and $res.snapshot) {
+            Render-Snapshot $res.snapshot
+            Render-AdminConsoleData $res.snapshot
+            Set-AdminToast "✅ 已撤销选中快照"
+          } elseif ($res -and $res.error) {
+            Set-AdminToast "❌ $($res.error)"
+          }
+        })
+        [System.Windows.Controls.Grid]::SetColumn($uBtn, 1)
+        [void]$row.Children.Add($uBtn)
+      }
+      [void]$u.SnapList.Children.Add($row)
+    }
+  }
+
+  # 最近审计日志列表
+  $u.LogList.Children.Clear()
+  $logs = if ($snap.recentLogs) { @($snap.recentLogs) } else { @() }
+  if ($logs.Count -eq 0) {
+    $emptyL = New-Object System.Windows.Controls.TextBlock
+    $emptyL.Text = "暂无操作审计日志"
+    $emptyL.FontSize = 11
+    $emptyL.Foreground = BrushFromHex($(if ($isLight) { "#5F6368" } else { "#8E918F" }))
+    [void]$u.LogList.Children.Add($emptyL)
+  } else {
+    foreach ($lg in ($logs | Select-Object -First 12)) {
+      $timeStr = ""
+      if ($lg.at) {
+        try { $timeStr = ([DateTime]::Parse([string]$lg.at)).ToLocalTime().ToString("HH:mm:ss") } catch { $timeStr = "" }
+      }
+      $detail = if ($lg.path) { [string]$lg.path } elseif ($lg.command) { [string]$lg.command } elseif ($lg.label) { [string]$lg.label } else { "" }
+      $tbL = New-Object System.Windows.Controls.TextBlock
+      $tbL.Text = "[$timeStr] $($lg.type)  $detail"
+      $tbL.FontFamily = New-Object System.Windows.Media.FontFamily("Consolas, Cascadia Mono")
+      $tbL.FontSize = 10.5
+      $tbL.Margin = New-Object System.Windows.Thickness(0, 0, 0, 4)
+      $tbL.TextTrimming = [System.Windows.TextTrimming]::CharacterEllipsis
+      $tbL.ToolTip = $tbL.Text
+      $tbL.Foreground = BrushFromHex($(if ($isLight) { "#3C4043" } else { "#C4C7C5" }))
+      [void]$u.LogList.Children.Add($tbL)
+    }
+  }
+
+  $activeCount = if ($snap.runtime -and $snap.runtime.activeTasks) { @($snap.runtime.activeTasks).Count } else { 0 }
+  $u.FooterStatus.Text = "本机管理端口 127.0.0.1:$AdminPort · 活跃任务: $activeCount"
+}
+
+function Open-NativeAdminConsole {
+  if ($null -eq $Script:AdminWindow) {
+    [xml]$adminXaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Gemini LocalFS · 本地安全管理台"
+        Width="780" Height="620"
+        WindowStartupLocation="CenterScreen"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        ShowInTaskbar="True"
+        ResizeMode="CanMinimize"
+        FontFamily="Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI">
+  <Border Name="AdminCard" Margin="14" CornerRadius="20" Background="#FA1B1C1E" BorderBrush="#3C4043" BorderThickness="1.2" Padding="18,14,18,14">
+    <Border.Effect>
+      <DropShadowEffect BlurRadius="28" ShadowDepth="6" Opacity="0.55" Color="#000000" />
+    </Border.Effect>
+    <Grid>
+      <Grid.RowDefinitions>
+        <RowDefinition Height="Auto" />
+        <RowDefinition Height="Auto" />
+        <RowDefinition Height="Auto" />
+        <RowDefinition Height="*" />
+        <RowDefinition Height="Auto" />
+      </Grid.RowDefinitions>
+
+      <!-- 标题栏（可拖拽） -->
+      <Grid Name="AdminDragBar" Grid.Row="0" Background="Transparent" Margin="0,0,0,12" Cursor="SizeAll">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="*" />
+          <ColumnDefinition Width="Auto" />
+        </Grid.ColumnDefinitions>
+        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+          <Viewbox Width="16" Height="16" Margin="0,0,8,0" VerticalAlignment="Center">
+            <Path Data="M12,2 C12.4,7.2 16.8,11.6 22,12 C16.8,12.4 12.4,16.8 12,22 C11.6,16.8 7.2,12.4 2,12 C7.2,11.6 11.6,7.2 12,2 Z">
+              <Path.Fill>
+                <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                  <GradientStop Color="#4285F4" Offset="0" />
+                  <GradientStop Color="#9B72CB" Offset="0.55" />
+                  <GradientStop Color="#D96570" Offset="1" />
+                </LinearGradientBrush>
+              </Path.Fill>
+            </Path>
+          </Viewbox>
+          <StackPanel>
+            <TextBlock Name="AdminTitle" Text="Gemini LocalFS · 本地安全管理台" FontSize="14" FontWeight="SemiBold" Foreground="#E8EAED" />
+            <TextBlock Name="AdminSubTitle" Text="原生桌面控制台 · 仅限本机回环认证访问" FontSize="10.5" Foreground="#9AA0A6" />
+          </StackPanel>
+        </StackPanel>
+        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+          <Button Name="AdminBtnRefresh" Content="🔄 刷新" Margin="0,0,6,0" Padding="9,4" FontSize="11" BorderThickness="1" Cursor="Hand" />
+          <Button Name="AdminBtnWeb" Content="🌐 网页版" Margin="0,0,6,0" Padding="9,4" FontSize="11" BorderThickness="1" Cursor="Hand" ToolTip="在默认浏览器打开 Web 版管理台" />
+          <Button Name="AdminBtnClose" Content="✕" Width="26" Height="26" Background="Transparent" BorderThickness="0" FontSize="12" Cursor="Hand" ToolTip="关闭窗口" />
+        </StackPanel>
+      </Grid>
+
+      <!-- 行 1：Gemini 绑定与 6 位 PIN -->
+      <Border Name="AdminAuthPanel" Grid.Row="1" CornerRadius="14" BorderThickness="1" Padding="12,10" Margin="0,0,0,10">
+        <StackPanel>
+          <TextBlock Name="AdminAuthTitle" Text="🔗 Gemini 绑定入口与一次性授权 PIN" FontSize="12" FontWeight="SemiBold" Margin="0,0,0,8" />
+          <Grid Margin="0,0,0,7">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="78" />
+              <ColumnDefinition Width="*" />
+              <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <TextBlock Text="MCP 入口" FontSize="11" Foreground="#8E918F" VerticalAlignment="Center" />
+            <Border Name="AdminUrlBox" Grid.Column="1" CornerRadius="8" BorderThickness="1" Padding="9,4.5">
+              <TextBlock Name="AdminUrlText" Text="加载中..." FontFamily="Consolas, Cascadia Mono" FontSize="11.5" TextTrimming="CharacterEllipsis" />
+            </Border>
+            <Button Name="AdminBtnCopyUrl" Grid.Column="2" Content="📋 复制地址" Margin="8,0,0,0" Padding="10,4.5" FontSize="11" BorderThickness="1" Cursor="Hand" />
+          </Grid>
+          <Grid>
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="78" />
+              <ColumnDefinition Width="*" />
+              <ColumnDefinition Width="Auto" />
+              <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <TextBlock Text="授权 PIN" FontSize="11" Foreground="#8E918F" VerticalAlignment="Center" />
+            <Border Name="AdminPinBox" Grid.Column="1" CornerRadius="8" BorderThickness="1" Padding="9,4.5">
+              <TextBlock Name="AdminPinText" Text="------" FontFamily="Consolas, Cascadia Mono" FontSize="13" FontWeight="Bold" />
+            </Border>
+            <Button Name="AdminBtnCopyPin" Grid.Column="2" Content="📋 复制 PIN" Margin="8,0,0,0" Padding="10,4.5" FontSize="11" BorderThickness="1" Cursor="Hand" />
+            <Button Name="AdminBtnResetPin" Grid.Column="3" Content="🔄 刷新 PIN" Margin="6,0,0,0" Padding="10,4.5" FontSize="11" BorderThickness="1" Cursor="Hand" />
+          </Grid>
+        </StackPanel>
+      </Border>
+
+      <!-- 行 2：三档权限 + 工作区与信任目录 -->
+      <Grid Grid.Row="2" Margin="0,0,0,10">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="260" />
+          <ColumnDefinition Width="10" />
+          <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+
+        <Border Name="AdminModePanel" Grid.Column="0" CornerRadius="14" BorderThickness="1" Padding="12,10">
+          <StackPanel>
+            <TextBlock Name="AdminModeTitle" Text="🛡️ 权限安全档位" FontSize="12" FontWeight="SemiBold" Margin="0,0,0,8" />
+            <Button Name="AdminModeReadOnly" Content="🔒 只读模式（写与跨区均审批）" Margin="0,0,0,6" Padding="10,6.5" FontSize="11" BorderThickness="1" Cursor="Hand" />
+            <Button Name="AdminModeAutoWs" Content="⚖️ 自主处理（区内自动·区外审批）" Margin="0,0,0,6" Padding="10,6.5" FontSize="11" BorderThickness="1" Cursor="Hand" />
+            <Button Name="AdminModeFullAccess" Content="🔓 完全放行（常规免批·护栏常在）" Padding="10,6.5" FontSize="11" BorderThickness="1" Cursor="Hand" />
+          </StackPanel>
+        </Border>
+
+        <StackPanel Grid.Column="2">
+          <Border Name="AdminWsPanel" CornerRadius="14" BorderThickness="1" Padding="12,9" Margin="0,0,0,8">
+            <StackPanel>
+              <Grid Margin="0,0,0,6">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="Auto" />
+                  <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Name="AdminWsTitle" Text="📂 默认工作区与常用切换" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
+                <Button Name="AdminBtnPickWs" Grid.Column="1" Content="📂 切换目录" Padding="8,2.5" FontSize="10.5" BorderThickness="1" Cursor="Hand" />
+                <Button Name="AdminBtnOpenWs" Grid.Column="2" Content="📁 打开" Margin="5,0,0,0" Padding="8,2.5" FontSize="10.5" BorderThickness="1" Cursor="Hand" />
+              </Grid>
+              <Border Name="AdminWsBox" CornerRadius="8" BorderThickness="1" Padding="8,4" Margin="0,0,0,6">
+                <TextBlock Name="AdminWsText" Text="" FontFamily="Consolas, Cascadia Mono" FontSize="11" TextTrimming="CharacterEllipsis" />
+              </Border>
+              <WrapPanel Name="AdminRecentWsWrap" Orientation="Horizontal" />
+            </StackPanel>
+          </Border>
+
+          <Border Name="AdminTrustPanel" CornerRadius="14" BorderThickness="1" Padding="12,8">
+            <StackPanel>
+              <TextBlock Name="AdminTrustTitle" Text="✅ 已信任外部目录" FontSize="11.5" FontWeight="SemiBold" Margin="0,0,0,5" />
+              <ScrollViewer MaxHeight="52" VerticalScrollBarVisibility="Auto">
+                <StackPanel Name="AdminTrustList" />
+              </ScrollViewer>
+            </StackPanel>
+          </Border>
+        </StackPanel>
+      </Grid>
+
+      <!-- 行 3：最近文件快照 & 审计日志双栏 -->
+      <Grid Grid.Row="3" Margin="0,0,0,10">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="*" />
+          <ColumnDefinition Width="10" />
+          <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+
+        <Border Name="AdminSnapPanel" Grid.Column="0" CornerRadius="14" BorderThickness="1" Padding="12,10">
+          <Grid>
+            <Grid.RowDefinitions>
+              <RowDefinition Height="Auto" />
+              <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+            <TextBlock Name="AdminSnapTitle" Grid.Row="0" Text="↩ 最近文件修改快照（支持单项撤销）" FontSize="12" FontWeight="SemiBold" Margin="0,0,0,7" />
+            <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+              <StackPanel Name="AdminSnapList" />
+            </ScrollViewer>
+          </Grid>
+        </Border>
+
+        <Border Name="AdminLogPanel" Grid.Column="2" CornerRadius="14" BorderThickness="1" Padding="12,10">
+          <Grid>
+            <Grid.RowDefinitions>
+              <RowDefinition Height="Auto" />
+              <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+            <TextBlock Name="AdminLogTitle" Grid.Row="0" Text="📜 最近审计操作日志" FontSize="12" FontWeight="SemiBold" Margin="0,0,0,7" />
+            <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+              <StackPanel Name="AdminLogList" />
+            </ScrollViewer>
+          </Grid>
+        </Border>
+      </Grid>
+
+      <!-- 底部状态栏 -->
+      <Grid Grid.Row="4">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="Auto" />
+          <ColumnDefinition Width="*" />
+          <ColumnDefinition Width="Auto" />
+        </Grid.ColumnDefinitions>
+        <TextBlock Name="AdminFooterStatus" Grid.Column="0" Text="就绪" FontSize="11" VerticalAlignment="Center" />
+        <TextBlock Name="AdminFooterToast" Grid.Column="1" Text="" FontSize="11" FontWeight="SemiBold" Margin="14,0,0,0" VerticalAlignment="Center" />
+        <Button Name="AdminBtnRestart" Grid.Column="2" Content="🔄 重启服务" Padding="10,4" FontSize="11" BorderThickness="1" Cursor="Hand" />
+      </Grid>
+    </Grid>
+  </Border>
+</Window>
+"@
+    $aReader = New-Object System.Xml.XmlNodeReader $adminXaml
+    $aw = [Windows.Markup.XamlReader]::Load($aReader)
+    $Script:AdminWindow = $aw
+    $u = @{
+      Card = $aw.FindName("AdminCard")
+      Shadow = ($aw.FindName("AdminCard")).Effect
+      DragBar = $aw.FindName("AdminDragBar")
+      Title = $aw.FindName("AdminTitle")
+      SubTitle = $aw.FindName("AdminSubTitle")
+      BtnRefresh = $aw.FindName("AdminBtnRefresh")
+      BtnWeb = $aw.FindName("AdminBtnWeb")
+      BtnClose = $aw.FindName("AdminBtnClose")
+      AuthPanel = $aw.FindName("AdminAuthPanel")
+      AuthTitle = $aw.FindName("AdminAuthTitle")
+      UrlBox = $aw.FindName("AdminUrlBox")
+      UrlText = $aw.FindName("AdminUrlText")
+      BtnCopyUrl = $aw.FindName("AdminBtnCopyUrl")
+      PinBox = $aw.FindName("AdminPinBox")
+      PinText = $aw.FindName("AdminPinText")
+      BtnCopyPin = $aw.FindName("AdminBtnCopyPin")
+      BtnResetPin = $aw.FindName("AdminBtnResetPin")
+      ModePanel = $aw.FindName("AdminModePanel")
+      ModeTitle = $aw.FindName("AdminModeTitle")
+      ModeReadOnly = $aw.FindName("AdminModeReadOnly")
+      ModeAutoWs = $aw.FindName("AdminModeAutoWs")
+      ModeFullAccess = $aw.FindName("AdminModeFullAccess")
+      WsPanel = $aw.FindName("AdminWsPanel")
+      WsTitle = $aw.FindName("AdminWsTitle")
+      BtnPickWs = $aw.FindName("AdminBtnPickWs")
+      BtnOpenWs = $aw.FindName("AdminBtnOpenWs")
+      WsBox = $aw.FindName("AdminWsBox")
+      WsText = $aw.FindName("AdminWsText")
+      RecentWsWrap = $aw.FindName("AdminRecentWsWrap")
+      TrustPanel = $aw.FindName("AdminTrustPanel")
+      TrustTitle = $aw.FindName("AdminTrustTitle")
+      TrustList = $aw.FindName("AdminTrustList")
+      SnapPanel = $aw.FindName("AdminSnapPanel")
+      SnapTitle = $aw.FindName("AdminSnapTitle")
+      SnapList = $aw.FindName("AdminSnapList")
+      LogPanel = $aw.FindName("AdminLogPanel")
+      LogTitle = $aw.FindName("AdminLogTitle")
+      LogList = $aw.FindName("AdminLogList")
+      FooterStatus = $aw.FindName("AdminFooterStatus")
+      FooterToast = $aw.FindName("AdminFooterToast")
+      BtnRestart = $aw.FindName("AdminBtnRestart")
+    }
+    $Script:AdminUi = $u
+
+    foreach ($b in @($u.BtnRefresh, $u.BtnWeb, $u.BtnCopyUrl, $u.BtnCopyPin, $u.BtnResetPin, $u.BtnPickWs, $u.BtnOpenWs, $u.BtnRestart, $u.ModeReadOnly, $u.ModeAutoWs, $u.ModeFullAccess)) {
+      $b.Template = $MiniBtnTemplate
+      $b.FocusVisualStyle = $null
+    }
+    $u.BtnClose.Template = $CloseBtnTemplate
+    $u.BtnClose.FocusVisualStyle = $null
+
+    $u.DragBar.Add_MouseLeftButtonDown({
+      if ($_.LeftButton -eq [System.Windows.Input.MouseButtonState]::Pressed) {
+        try { $Script:AdminWindow.DragMove() } catch {}
+      }
+    })
+    $u.BtnClose.Add_Click({
+      $Script:AdminWindow.Hide()
+      Sync-FlowAnimation (Test-AnyOverlayVisible) ($Script:ActiveTasks.Count -gt 0)
+    })
+    $aw.Add_Closing({
+      param($s, $e)
+      $e.Cancel = $true
+      $Script:AdminWindow.Hide()
+      Sync-FlowAnimation (Test-AnyOverlayVisible) ($Script:ActiveTasks.Count -gt 0)
+    })
+    $aw.Add_KeyDown({
+      if ($_.Key -eq [System.Windows.Input.Key]::Escape) {
+        $Script:AdminWindow.Hide()
+        Sync-FlowAnimation (Test-AnyOverlayVisible) ($Script:ActiveTasks.Count -gt 0)
+      }
+    })
+    $u.BtnRefresh.Add_Click({
+      $res = Send-OverlayDecision @{ action = "get_state" }
+      if ($res -and $res.snapshot) {
+        Render-Snapshot $res.snapshot
+        Render-AdminConsoleData $res.snapshot
+        Set-AdminToast "✅ 状态已刷新"
+      }
+    })
+    $u.BtnWeb.Add_Click({
+      Start-Process "http://127.0.0.1:$AdminPort" -ErrorAction SilentlyContinue
+    })
+    $u.BtnCopyUrl.Add_Click({
+      if ($Script:AdminUi.UrlText.Text) {
+        [System.Windows.Clipboard]::SetText($Script:AdminUi.UrlText.Text)
+        Set-AdminToast "✅ 已复制 MCP 地址"
+      }
+    })
+    $u.BtnCopyPin.Add_Click({
+      if ($Script:AdminLastSnap -and $Script:AdminLastSnap.localAuthInfo -and $Script:AdminLastSnap.localAuthInfo.activePin) {
+        [System.Windows.Clipboard]::SetText([string]$Script:AdminLastSnap.localAuthInfo.activePin)
+        Set-AdminToast "✅ 已复制 6 位 PIN"
+      }
+    })
+    $u.BtnResetPin.Add_Click({
+      $res = Send-OverlayDecision @{ action = "reset_pin" }
+      if ($res -and $res.ok -and $res.snapshot) {
+        Render-AdminConsoleData $res.snapshot
+        Set-AdminToast "✅ 已刷新 6 位授权 PIN"
+      }
+    })
+    $u.ModeReadOnly.Add_Click({
+      $res = Send-OverlayDecision @{ action = "set_mode"; mode = "read_only" }
+      if ($res -and $res.snapshot) { Render-Snapshot $res.snapshot; Render-AdminConsoleData $res.snapshot; Set-AdminToast "✅ 已切换为只读模式" }
+    })
+    $u.ModeAutoWs.Add_Click({
+      $res = Send-OverlayDecision @{ action = "set_mode"; mode = "auto_workspace" }
+      if ($res -and $res.snapshot) { Render-Snapshot $res.snapshot; Render-AdminConsoleData $res.snapshot; Set-AdminToast "✅ 已切换为自主处理" }
+    })
+    $u.ModeFullAccess.Add_Click({
+      $res = Send-OverlayDecision @{ action = "set_mode"; mode = "full_access" }
+      if ($res -and $res.snapshot) { Render-Snapshot $res.snapshot; Render-AdminConsoleData $res.snapshot; Set-AdminToast "✅ 已切换为完全放行" }
+    })
+    $u.BtnPickWs.Add_Click({
+      $Script:DialogOpen = $true
+      try {
+        $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+        $dlg.Description = "选择新的默认工作区目录"
+        $dlg.ShowNewFolderButton = $true
+        if ($Script:LastWorkspaceDir -and [System.IO.Directory]::Exists($Script:LastWorkspaceDir)) {
+          $dlg.SelectedPath = $Script:LastWorkspaceDir
+        }
+        if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK -and -not [string]::IsNullOrWhiteSpace($dlg.SelectedPath)) {
+          $res = Send-OverlayDecision @{ action = "set_workspace"; dir = $dlg.SelectedPath }
+          if ($res -and $res.ok -and $res.snapshot) {
+            Render-Snapshot $res.snapshot
+            Render-AdminConsoleData $res.snapshot
+            Set-AdminToast "✅ 已切换工作区目录"
+          } elseif ($res -and $res.error) {
+            Set-AdminToast "❌ $($res.error)"
+          }
+        }
+      } finally {
+        $Script:DialogOpen = $false
+      }
+    })
+    $u.BtnOpenWs.Add_Click({
+      if ($Script:LastWorkspaceDir -and [System.IO.Directory]::Exists($Script:LastWorkspaceDir)) {
+        Start-Process "explorer.exe" -ArgumentList "`"$($Script:LastWorkspaceDir)`"" -ErrorAction SilentlyContinue
+      }
+    })
+    $u.BtnRestart.Add_Click({
+      $BtnRestart.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent)))
+    })
+  }
+
+  Apply-AdminConsoleTheme $Script:IsLightTheme
+  $res = Send-OverlayDecision @{ action = "get_state" }
+  if ($res -and $res.snapshot) {
+    Render-AdminConsoleData $res.snapshot
+  }
+  Set-AdminToast ""
+  if (-not $Script:AdminWindow.IsVisible) {
+    $Script:AdminWindow.Show()
+  }
+  if ($Script:AdminWindow.WindowState -eq [System.Windows.WindowState]::Minimized) {
+    $Script:AdminWindow.WindowState = [System.Windows.WindowState]::Normal
+  }
+  $Script:AdminWindow.Activate() | Out-Null
+  Sync-FlowAnimation $true ($Script:ActiveTasks.Count -gt 0)
+}
+
+# 打开本机安全管理台（弹出原生桌面窗口，告别跳浏览器标签页）
 $BtnOpenAdmin.Add_Click({
-  Start-Process "http://127.0.0.1:$AdminPort" -ErrorAction SilentlyContinue
+  Open-NativeAdminConsole
 })
 
 # 点击工作区路径条，直接在资源管理器打开该文件夹
@@ -1972,13 +2648,13 @@ $Timer.Add_Tick({
         Sync-FlowAnimation $true ($Script:ActiveTasks.Count -gt 0)
       }
     } else {
-      # 切去其它应用时自动隐藏并暂停流光动画，后台 0% GPU 占用
+      # 切去其它应用时自动隐藏药丸；仅当药丸与独立控制台均隐藏时才暂停流光动画
       if ($Window.IsVisible) {
         $Script:IsExpanded = $false
         $Script:UserDragged = $false
         $Script:PreviewOpen = $false
-        Sync-FlowAnimation $false $false
         $Window.Hide()
+        Sync-FlowAnimation (Test-AnyOverlayVisible) ($Script:ActiveTasks.Count -gt 0)
       }
     }
   }
