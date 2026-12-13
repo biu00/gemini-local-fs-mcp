@@ -239,19 +239,19 @@ public class GeminiWindowLocator {
         ResizeMode="NoResize"
         FontFamily="Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI">
   <Grid>
-    <!-- 态 1：常驻 Gemini 迷你药丸按钮 (轻点展开工作台，按住可拖拽微调位置) -->
+    <!-- 态 1：常驻 Gemini 迷你药丸按钮 (NS2 风格常驻流光边框，轻点展开，按住拖动，右键复位) -->
     <Border Name="PillCard"
             Margin="10"
-            CornerRadius="18"
+            CornerRadius="19"
             Background="#F21E1F20"
             BorderBrush="#3C4043"
-            BorderThickness="1"
+            BorderThickness="2"
             Padding="11,5.5"
             Cursor="Hand"
             Visibility="Visible"
             ToolTip="点击展开本地文件工作台（按住拖动调整位置，右键恢复默认位置）">
       <Border.Effect>
-        <DropShadowEffect BlurRadius="16" ShadowDepth="4" Opacity="0.38" Color="#000000" />
+        <DropShadowEffect BlurRadius="18" ShadowDepth="3" Opacity="0.40" Color="#000000" />
       </Border.Effect>
       <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
         <Viewbox Width="13" Height="13" Margin="0,0,6,0" VerticalAlignment="Center">
@@ -281,7 +281,7 @@ public class GeminiWindowLocator {
             CornerRadius="20"
             Background="#F71E1F20"
             BorderBrush="#333537"
-            BorderThickness="1"
+            BorderThickness="1.8"
             Padding="14,9,14,11"
             Visibility="Collapsed">
       <Border.Effect>
@@ -559,13 +559,69 @@ foreach ($b in @($ModeToggleBtn, $BtnSwitchWs, $BtnPreview, $BtnUndo, $BtnOpenAd
 }
 $WsChipTemplate = New-PillButtonTemplate 9
 
-# Gemini 蓝-紫-粉极光渐变边框画刷（药丸悬停微光）
-$PillAuroraBrush = New-Object System.Windows.Media.LinearGradientBrush
-$PillAuroraBrush.StartPoint = New-Object System.Windows.Point(0, 0)
-$PillAuroraBrush.EndPoint = New-Object System.Windows.Point(1, 1)
-$PillAuroraBrush.GradientStops.Add((New-Object System.Windows.Media.GradientStop(([System.Windows.Media.ColorConverter]::ConvertFromString("#4285F4")), 0.0)))
-$PillAuroraBrush.GradientStops.Add((New-Object System.Windows.Media.GradientStop(([System.Windows.Media.ColorConverter]::ConvertFromString("#9B72CB")), 0.52)))
-$PillAuroraBrush.GradientStops.Add((New-Object System.Windows.Media.GradientStop(([System.Windows.Media.ColorConverter]::ConvertFromString("#D96570")), 1.0)))
+# NS2 风格常驻珍珠虹彩流光边框引擎（GPU 硬件 DoubleAnimation + SpreadMethod=Repeat 无缝斜向循环，隐藏时自动休眠 0 占用）
+function New-Ns2FlowBrush([string[]]$hexStops) {
+  $brush = New-Object System.Windows.Media.LinearGradientBrush
+  $brush.MappingMode = [System.Windows.Media.BrushMappingMode]::RelativeToBoundingBox
+  $brush.SpreadMethod = [System.Windows.Media.GradientSpreadMethod]::Repeat
+  $brush.StartPoint = New-Object System.Windows.Point(0, 0)
+  $brush.EndPoint = New-Object System.Windows.Point(1, 0.4)
+  $count = $hexStops.Length
+  for ($i = 0; $i -lt $count; $i++) {
+    $offset = if ($count -gt 1) { [double]$i / [double]($count - 1) } else { 0.0 }
+    $color = [System.Windows.Media.ColorConverter]::ConvertFromString($hexStops[$i])
+    $brush.GradientStops.Add((New-Object System.Windows.Media.GradientStop($color, $offset)))
+  }
+  $xform = New-Object System.Windows.Media.TranslateTransform(0, 0)
+  $brush.RelativeTransform = $xform
+  return @{ Brush = $brush; Transform = $xform }
+}
+
+# 深色主题：晶莹霓虹虹彩；浅色主题：NS2 实机白底高明度珍珠虹彩；干活态：极速冷青电光紫
+$Script:FlowDark = New-Ns2FlowBrush @("#38D6FF", "#4DF2B8", "#FFE066", "#FF7EB6", "#A57BFF", "#4FA8FF", "#38D6FF")
+$Script:FlowLight = New-Ns2FlowBrush @("#00B4FF", "#00D68F", "#FFB800", "#FF549A", "#8B5CF6", "#1A73E8", "#00B4FF")
+$Script:FlowBusy = New-Ns2FlowBrush @("#00E5FF", "#4285F4", "#9B72CB", "#00E5FF", "#4285F4", "#9B72CB", "#00E5FF")
+
+$Script:FlowRunning = $false
+$Script:FlowSpeedMode = ""
+
+function Sync-FlowAnimation([bool]$shouldRun, [bool]$isBusy = $false) {
+  $targetSpeed = if ($isBusy) { "busy" } else { "idle" }
+  if (-not $shouldRun) {
+    if ($Script:FlowRunning) {
+      foreach ($pair in @($Script:FlowDark, $Script:FlowLight, $Script:FlowBusy)) {
+        try { $pair.Transform.BeginAnimation([System.Windows.Media.TranslateTransform]::XProperty, $null) } catch {}
+      }
+      $Script:FlowRunning = $false
+      $Script:FlowSpeedMode = ""
+    }
+    return
+  }
+
+  if ($Script:FlowRunning -and $Script:FlowSpeedMode -eq $targetSpeed) { return }
+
+  $sec = if ($isBusy) { 1.45 } else { 3.4 }
+  $anim = New-Object System.Windows.Media.Animation.DoubleAnimation
+  # 数学精确无缝周期：EndPoint=(1,0.4) -> 1^2 + 0.4^2 = 1.16，X 走完 1.16 恰好等于 1.0000 个 Repeat 周期，零跳变接缝
+  $anim.From = 0.0
+  $anim.To = 1.16
+  $anim.Duration = [System.Windows.Duration]::new([TimeSpan]::FromSeconds($sec))
+  $anim.RepeatBehavior = [System.Windows.Media.Animation.RepeatBehavior]::Forever
+
+  foreach ($pair in @($Script:FlowDark, $Script:FlowLight, $Script:FlowBusy)) {
+    try {
+      $pair.Transform.BeginAnimation([System.Windows.Media.TranslateTransform]::XProperty, $anim)
+    } catch {}
+  }
+  $Script:FlowRunning = $true
+  $Script:FlowSpeedMode = $targetSpeed
+}
+
+function Get-ActiveFlowBrush {
+  if ($Script:ActiveTasks.Count -gt 0) { return $Script:FlowBusy.Brush }
+  if ($Script:IsLightTheme) { return $Script:FlowLight.Brush }
+  return $Script:FlowDark.Brush
+}
 
 $Script:RecentWorkspaces = @()
 $Script:PillHovered = $false
@@ -735,8 +791,7 @@ function Apply-Theme([bool]$isLight) {
   if ($isLight) {
     # Gemini 浅色主题配色 (Material 3 Light)
     $PillCard.Background = BrushFromHex("#F5FFFFFF")
-    $PillCard.BorderBrush = BrushFromHex("#D3DCE6")
-    if ($PillShadow) { $PillShadow.Opacity = 0.14; $PillShadow.BlurRadius = 14 }
+    if ($PillShadow) { $PillShadow.Opacity = 0.16; $PillShadow.BlurRadius = 15 }
     $PillModeText.Foreground = BrushFromHex("#1F1F1F")
     $PillSep.Foreground = BrushFromHex("#8E918F")
     $PillWsText.Foreground = BrushFromHex("#0B57D0")
@@ -803,8 +858,7 @@ function Apply-Theme([bool]$isLight) {
   } else {
     # Gemini 深色主题配色 (Material 3 Dark)
     $PillCard.Background = BrushFromHex("#F21E1F20")
-    $PillCard.BorderBrush = BrushFromHex("#3C4043")
-    if ($PillShadow) { $PillShadow.Opacity = 0.42; $PillShadow.BlurRadius = 16 }
+    if ($PillShadow) { $PillShadow.Opacity = 0.42; $PillShadow.BlurRadius = 18 }
     $PillModeText.Foreground = BrushFromHex("#E3E3E3")
     $PillSep.Foreground = BrushFromHex("#8E918F")
     $PillWsText.Foreground = BrushFromHex("#A8C7FA")
@@ -933,19 +987,16 @@ function Update-ModeHighlight([string]$mode, [bool]$hasPending) {
     $borderHex = if ($isLight) { "#D93025" } else { "#EA4335" }
     $OuterCard.BorderBrush = BrushFromHex($borderHex)
     $PillCard.BorderBrush = BrushFromHex($borderHex)
-  } elseif ($Script:ActiveTasks.Count -gt 0) {
-    $borderHex = if ($isLight) { "#1A73E8" } else { "#4C8DF6" }
-    $OuterCard.BorderBrush = BrushFromHex($borderHex)
-    $PillCard.BorderBrush = if ($Script:PillHovered) { $PillAuroraBrush } else { BrushFromHex($borderHex) }
   } else {
-    $borderHex = if ($isLight) { "#DDE3EA" } else { "#333537" }
-    $OuterCard.BorderBrush = BrushFromHex($borderHex)
-    if ($Script:PillHovered) {
-      $PillCard.BorderBrush = $PillAuroraBrush
-    } else {
-      $pillBorder = if ($isLight) { "#D3DCE6" } else { "#3C4043" }
-      $PillCard.BorderBrush = BrushFromHex($pillBorder)
+    # NS2 常驻流光边框：正常空闲=清透彩虹慢流，AI 干活中=高能蓝紫快流（引用判重防闪烁）
+    $flowBrush = Get-ActiveFlowBrush
+    if (-not [object]::ReferenceEquals($OuterCard.BorderBrush, $flowBrush)) {
+      $OuterCard.BorderBrush = $flowBrush
     }
+    if (-not [object]::ReferenceEquals($PillCard.BorderBrush, $flowBrush)) {
+      $PillCard.BorderBrush = $flowBrush
+    }
+    Sync-FlowAnimation $Window.IsVisible ($Script:ActiveTasks.Count -gt 0)
   }
 }
 
@@ -1483,6 +1534,7 @@ function Expand-WorkbenchCard([bool]$forceExpandTabs = $false) {
   }
   Update-PositionAboveGeminiInput $false
   Start-FadeInWindow 140
+  Sync-FlowAnimation $true ($Script:ActiveTasks.Count -gt 0)
   $Window.Topmost = $false
   $Window.Topmost = $true
 }
@@ -1501,7 +1553,9 @@ function Collapse-ToPill {
     }
     Update-PositionAboveGeminiInput $true
     Start-FadeInWindow 120
+    Sync-FlowAnimation $true ($Script:ActiveTasks.Count -gt 0)
   } else {
+    Sync-FlowAnimation $false $false
     $Window.Hide()
   }
 }
@@ -1539,21 +1593,20 @@ $PillCard.Add_MouseLeftButtonDown({
 
 $PillCard.Add_MouseEnter({
   $Script:PillHovered = $true
-  $PillCard.BorderBrush = $PillAuroraBrush
-  $PillCard.BorderThickness = New-Object System.Windows.Thickness(1.5)
+  $PillCard.BorderThickness = New-Object System.Windows.Thickness(2.4)
   if ($PillShadow) {
-    $PillShadow.BlurRadius = 22
-    $PillShadow.Opacity = if ($Script:IsLightTheme) { 0.24 } else { 0.60 }
+    $PillShadow.BlurRadius = 24
+    $PillShadow.Opacity = if ($Script:IsLightTheme) { 0.25 } else { 0.62 }
   }
 })
 
 $PillCard.Add_MouseLeave({
   $Script:PillHovered = $false
-  $PillCard.BorderThickness = New-Object System.Windows.Thickness(1)
+  $PillCard.BorderThickness = New-Object System.Windows.Thickness(2)
   Update-ModeHighlight $Script:LastMode $Script:HasPending
   if ($PillShadow) {
-    $PillShadow.BlurRadius = if ($Script:IsLightTheme) { 14 } else { 16 }
-    $PillShadow.Opacity = if ($Script:IsLightTheme) { 0.14 } else { 0.42 }
+    $PillShadow.BlurRadius = if ($Script:IsLightTheme) { 15 } else { 18 }
+    $PillShadow.Opacity = if ($Script:IsLightTheme) { 0.16 } else { 0.42 }
   }
 })
 
@@ -1910,18 +1963,21 @@ $Timer.Add_Tick({
         $Window.Opacity = 0.01
         $Window.Show()
         if (Should-AutoPosition) { Update-PositionAboveGeminiInput $true }
-        $Window.Opacity = 1.0
+        Start-FadeInWindow 120
+        Sync-FlowAnimation $true ($Script:ActiveTasks.Count -gt 0)
         $Window.Topmost = $false
         $Window.Topmost = $true
       } else {
         if (Should-AutoPosition) { Update-PositionAboveGeminiInput $true }
+        Sync-FlowAnimation $true ($Script:ActiveTasks.Count -gt 0)
       }
     } else {
-      # 切去其它应用时自动隐藏并重置展开态为药丸，避免挡住其它窗口
+      # 切去其它应用时自动隐藏并暂停流光动画，后台 0% GPU 占用
       if ($Window.IsVisible) {
         $Script:IsExpanded = $false
         $Script:UserDragged = $false
         $Script:PreviewOpen = $false
+        Sync-FlowAnimation $false $false
         $Window.Hide()
       }
     }
