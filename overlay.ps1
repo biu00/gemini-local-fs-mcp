@@ -323,6 +323,7 @@ public class GeminiWindowLocator {
             <Button Name="BtnUndo" Margin="0,0,5,0" Padding="8,2.5" Background="#282A2C" Foreground="#C4C7C5" BorderBrush="#444746" BorderThickness="1" FontSize="10.5" Cursor="Hand" ToolTip="一键撤销最近一次 AI 文件修改或删除" Content="↩ 撤销" />
             <Button Name="BtnOpenAdmin" Margin="0,0,5,0" Padding="8,2.5" Background="#282A2C" Foreground="#C4C7C5" BorderBrush="#444746" BorderThickness="1" FontSize="10.5" Cursor="Hand" ToolTip="在浏览器打开本机安全管理台" Content="🌐 管理台" />
             <Button Name="BtnRestart" Margin="0,0,5,0" Padding="7,2.5" Background="#282A2C" Foreground="#C4C7C5" BorderBrush="#444746" BorderThickness="1" FontSize="10.5" Cursor="Hand" ToolTip="后台静默重启 MCP 服务" Content="🔄" />
+            <Button Name="BtnStop" Margin="0,0,4,0" Padding="7,2.5" Background="#3A2424" Foreground="#F2B8B5" BorderBrush="#5C3232" BorderThickness="1" FontSize="10.5" Cursor="Hand" ToolTip="彻底停止 MCP 后台服务与公网转发并退出药丸" Content="⏻" />
             <Button Name="CloseBtn" Content="✕" Width="22" Height="22"
                     Background="Transparent" Foreground="#9AA0A6" BorderThickness="0" FocusVisualStyle="{x:Null}"
                     FontSize="11" Cursor="Hand" ToolTip="收起回药丸按钮" />
@@ -342,6 +343,12 @@ public class GeminiWindowLocator {
             <TextBlock Name="ToastHintText" Grid.Column="2" Text="" Foreground="#81C995" FontSize="10.5" Margin="8,0,0,0" VerticalAlignment="Center" />
           </Grid>
         </Border>
+
+        <!-- 常用工作区快捷胶囊条 (有 2 个及以上历史工作区时自动显示，左键秒切，右键移除) -->
+        <StackPanel Name="RecentWsRow" Orientation="Horizontal" Margin="2,0,2,6" Visibility="Collapsed">
+          <TextBlock Name="RecentWsLabel" Text="最近:" Foreground="#8E918F" FontSize="10" Margin="0,2,6,0" VerticalAlignment="Top" />
+          <WrapPanel Name="RecentWsWrap" Orientation="Horizontal" MaxWidth="590" />
+        </StackPanel>
 
         <!-- 实时连接与工作状态条（解决长时间“正在连接”时无反馈的问题） -->
         <Border Name="ActivityBar" Margin="0,0,0,7" Background="#161718" CornerRadius="10" Padding="9,4.5" BorderBrush="#282A2C" BorderThickness="1">
@@ -469,7 +476,11 @@ $BtnPreview = $Window.FindName("BtnPreview")
 $BtnUndo = $Window.FindName("BtnUndo")
 $BtnOpenAdmin = $Window.FindName("BtnOpenAdmin")
 $BtnRestart = $Window.FindName("BtnRestart")
+$BtnStop = $Window.FindName("BtnStop")
 $CloseBtn = $Window.FindName("CloseBtn")
+$RecentWsRow = $Window.FindName("RecentWsRow")
+$RecentWsLabel = $Window.FindName("RecentWsLabel")
+$RecentWsWrap = $Window.FindName("RecentWsWrap")
 $PreviewSection = $Window.FindName("PreviewSection")
 $PreviewTitle = $Window.FindName("PreviewTitle")
 $PreviewMeta = $Window.FindName("PreviewMeta")
@@ -542,9 +553,104 @@ foreach ($b in @($BtnApproveOnce, $BtnApproveDir, $BtnDeny)) {
   $b.Template = $ActionBtnTemplate
   $b.FocusVisualStyle = $null
 }
-foreach ($b in @($ModeToggleBtn, $BtnSwitchWs, $BtnPreview, $BtnUndo, $BtnOpenAdmin, $BtnRestart, $BtnPrevSnap, $BtnNextSnap, $BtnPreviewUndo)) {
+foreach ($b in @($ModeToggleBtn, $BtnSwitchWs, $BtnPreview, $BtnUndo, $BtnOpenAdmin, $BtnRestart, $BtnStop, $BtnPrevSnap, $BtnNextSnap, $BtnPreviewUndo)) {
   $b.Template = $MiniBtnTemplate
   $b.FocusVisualStyle = $null
+}
+$WsChipTemplate = New-PillButtonTemplate 9
+
+# Gemini 蓝-紫-粉极光渐变边框画刷（药丸悬停微光）
+$PillAuroraBrush = New-Object System.Windows.Media.LinearGradientBrush
+$PillAuroraBrush.StartPoint = New-Object System.Windows.Point(0, 0)
+$PillAuroraBrush.EndPoint = New-Object System.Windows.Point(1, 1)
+$PillAuroraBrush.GradientStops.Add((New-Object System.Windows.Media.GradientStop(([System.Windows.Media.ColorConverter]::ConvertFromString("#4285F4")), 0.0)))
+$PillAuroraBrush.GradientStops.Add((New-Object System.Windows.Media.GradientStop(([System.Windows.Media.ColorConverter]::ConvertFromString("#9B72CB")), 0.52)))
+$PillAuroraBrush.GradientStops.Add((New-Object System.Windows.Media.GradientStop(([System.Windows.Media.ColorConverter]::ConvertFromString("#D96570")), 1.0)))
+
+$Script:RecentWorkspaces = @()
+$Script:PillHovered = $false
+
+function Start-FadeInWindow([int]$durationMs = 135) {
+  try {
+    $anim = New-Object System.Windows.Media.Animation.DoubleAnimation
+    $anim.From = 0.08
+    $anim.To = 1.0
+    $anim.Duration = [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds($durationMs))
+    $ease = New-Object System.Windows.Media.Animation.CubicEase
+    $ease.EasingMode = [System.Windows.Media.Animation.EasingMode]::EaseOut
+    $anim.EasingFunction = $ease
+    $Window.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $anim)
+  } catch {
+    $Window.Opacity = 1.0
+  }
+}
+
+function Render-RecentWorkspaces {
+  $RecentWsWrap.Children.Clear()
+  if ($null -eq $Script:RecentWorkspaces -or $Script:RecentWorkspaces.Count -lt 2) {
+    $RecentWsRow.Visibility = [System.Windows.Visibility]::Collapsed
+    return
+  }
+  $RecentWsRow.Visibility = [System.Windows.Visibility]::Visible
+  $isLight = $Script:IsLightTheme
+  $RecentWsLabel.Foreground = BrushFromHex($(if ($isLight) { "#5F6368" } else { "#8E918F" }))
+
+  foreach ($dirPath in $Script:RecentWorkspaces) {
+    $p = [string]$dirPath
+    if ([string]::IsNullOrWhiteSpace($p)) { continue }
+    $isCurrent = $p.Equals($Script:LastWorkspaceDir, [System.StringComparison]::OrdinalIgnoreCase)
+    $leaf = Split-Path -Leaf $p
+    if ([string]::IsNullOrWhiteSpace($leaf)) { $leaf = $p }
+    if ($leaf.Length -gt 20) { $leaf = $leaf.Substring(0, 18) + "…" }
+
+    $chip = New-Object System.Windows.Controls.Button
+    $chip.Template = $WsChipTemplate
+    $chip.FocusVisualStyle = $null
+    $chip.Cursor = [System.Windows.Input.Cursors]::Hand
+    $chip.Margin = New-Object System.Windows.Thickness(0, 0, 5, 3)
+    $chip.Padding = New-Object System.Windows.Thickness(7, 2, 7, 2)
+    $chip.FontSize = 10
+    $chip.BorderThickness = New-Object System.Windows.Thickness(1)
+    $chip.Tag = $p
+
+    if ($isCurrent) {
+      $chip.Content = "● $leaf"
+      $chip.FontWeight = [System.Windows.FontWeights]::SemiBold
+      $chip.Background = BrushFromHex($(if ($isLight) { "#D3E3FD" } else { "#004A77" }))
+      $chip.BorderBrush = BrushFromHex($(if ($isLight) { "#A8C7FA" } else { "#4C8DF6" }))
+      $chip.Foreground = BrushFromHex($(if ($isLight) { "#041E49" } else { "#C2E7FF" }))
+      $chip.ToolTip = "当前工作区: $p"
+    } else {
+      $chip.Content = $leaf
+      $chip.Background = BrushFromHex($(if ($isLight) { "#F0F4F9" } else { "#222426" }))
+      $chip.BorderBrush = BrushFromHex($(if ($isLight) { "#D3DCE6" } else { "#3C4043" }))
+      $chip.Foreground = BrushFromHex($(if ($isLight) { "#3C4043" } else { "#C4C7C5" }))
+      $chip.ToolTip = "点击一键切换工作区：$p`n（右键从最近列表移除）"
+      $chip.Add_Click({
+        param($sender, $e)
+        $targetDir = [string]$sender.Tag
+        if (-not [string]::IsNullOrWhiteSpace($targetDir)) {
+          $res = Send-OverlayDecision @{ action = "set_workspace"; dir = $targetDir }
+          if ($res -and $res.ok) {
+            if ($res.snapshot) { Render-Snapshot $res.snapshot }
+            Show-Toast "已秒切工作区"
+          }
+        }
+      })
+      $chip.Add_MouseRightButtonUp({
+        param($sender, $e)
+        $targetDir = [string]$sender.Tag
+        if (-not [string]::IsNullOrWhiteSpace($targetDir)) {
+          $res = Send-OverlayDecision @{ action = "remove_workspace_history"; dir = $targetDir }
+          if ($res -and $res.ok -and $res.snapshot) {
+            Render-Snapshot $res.snapshot
+            Show-Toast "已移除历史项"
+          }
+        }
+      })
+    }
+    [void]$RecentWsWrap.Children.Add($chip)
+  }
 }
 $CloseBtn.Template = $CloseBtnTemplate
 $CloseBtn.FocusVisualStyle = $null
@@ -658,6 +764,9 @@ function Apply-Theme([bool]$isLight) {
     $BtnPreviewUndo.Background = BrushFromHex("#FCE8E6")
     $BtnPreviewUndo.Foreground = BrushFromHex("#B3261E")
     $BtnPreviewUndo.BorderBrush = BrushFromHex("#F6AEA9")
+    $BtnStop.Background = BrushFromHex("#FCE8E6")
+    $BtnStop.Foreground = BrushFromHex("#B3261E")
+    $BtnStop.BorderBrush = BrushFromHex("#F6AEA9")
     $BtnClosePreview.Foreground = BrushFromHex("#5F6368")
     $StatusHint.Foreground = BrushFromHex("#1F1F1F")
     $ModeChevron.Foreground = BrushFromHex("#5F6368")
@@ -756,10 +865,14 @@ function Apply-Theme([bool]$isLight) {
     $BtnApproveDir.BorderBrush = BrushFromHex("#444746")
     $BtnDeny.Background = BrushFromHex("#3C2525")
     $BtnDeny.Foreground = BrushFromHex("#F2B8B5")
+    $BtnStop.Background = BrushFromHex("#3A2424")
+    $BtnStop.Foreground = BrushFromHex("#F2B8B5")
+    $BtnStop.BorderBrush = BrushFromHex("#5C3232")
   }
 
   Update-ModeHighlight $Script:LastMode $Script:HasPending
   if ($Script:LastPreviewData) { Render-DiffPreview $Script:LastPreviewData }
+  Render-RecentWorkspaces
 }
 
 function Update-ModeHighlight([string]$mode, [bool]$hasPending) {
@@ -1142,8 +1255,14 @@ function Render-Snapshot($snap) {
     $leaf = Split-Path -Leaf $Script:LastWorkspaceDir
     if ([string]::IsNullOrWhiteSpace($leaf)) { $leaf = $Script:LastWorkspaceDir }
     $PillWsText.Text = $leaf
-    $PillCard.ToolTip = "当前工作区: $($Script:LastWorkspaceDir)`n点击展开本地文件工作台（可拖动位置）"
+    $PillCard.ToolTip = "当前工作区: $($Script:LastWorkspaceDir)`n点击展开本地文件工作台（按住拖动，右键复位）"
   }
+  if ($snap.recentWorkspaces) {
+    $Script:RecentWorkspaces = @($snap.recentWorkspaces)
+  } else {
+    $Script:RecentWorkspaces = @()
+  }
+  Render-RecentWorkspaces
 
   $undoCount = 0
   if ($null -ne $snap.undoableCount) { $undoCount = [int]$snap.undoableCount }
@@ -1359,7 +1478,7 @@ function Expand-WorkbenchCard([bool]$forceExpandTabs = $false) {
     $Window.Show()
   }
   Update-PositionAboveGeminiInput $false
-  $Window.Opacity = 1.0
+  Start-FadeInWindow 140
   $Window.Topmost = $false
   $Window.Topmost = $true
 }
@@ -1377,7 +1496,7 @@ function Collapse-ToPill {
       $Window.Show()
     }
     Update-PositionAboveGeminiInput $true
-    $Window.Opacity = 1.0
+    Start-FadeInWindow 120
   } else {
     $Window.Hide()
   }
@@ -1411,6 +1530,28 @@ $PillCard.Add_MouseLeftButtonDown({
     } else {
       Expand-WorkbenchCard $true
     }
+  }
+})
+
+$PillCard.Add_MouseEnter({
+  $Script:PillHovered = $true
+  $PillCard.BorderBrush = $PillAuroraBrush
+  if ($PillShadow) {
+    $PillShadow.BlurRadius = 20
+    $PillShadow.Opacity = if ($Script:IsLightTheme) { 0.22 } else { 0.58 }
+  }
+})
+
+$PillCard.Add_MouseLeave({
+  $Script:PillHovered = $false
+  if ($Script:HasPending) {
+    $PillCard.BorderBrush = BrushFromHex($(if ($Script:IsLightTheme) { "#F9AB00" } else { "#F59E0B" }))
+  } else {
+    $PillCard.BorderBrush = BrushFromHex($(if ($Script:IsLightTheme) { "#D3DCE6" } else { "#3C4043" }))
+  }
+  if ($PillShadow) {
+    $PillShadow.BlurRadius = if ($Script:IsLightTheme) { 14 } else { 16 }
+    $PillShadow.Opacity = if ($Script:IsLightTheme) { 0.14 } else { 0.42 }
   }
 })
 
@@ -1545,6 +1686,56 @@ $WorkspaceBar.Add_MouseLeftButtonUp({
   if ($Script:LastWorkspaceDir -and [System.IO.Directory]::Exists($Script:LastWorkspaceDir)) {
     Start-Process "explorer.exe" -ArgumentList "`"$($Script:LastWorkspaceDir)`"" -ErrorAction SilentlyContinue
   }
+})
+
+# 彻底停止服务并退出（免终端 stop.ps1）
+$BtnStop.Add_Click({
+  $Script:DialogOpen = $true
+  try {
+    $confirm = [System.Windows.Forms.MessageBox]::Show(
+      "确定要彻底停止本地 MCP 后台服务、关闭 Tailscale Funnel 公网转发并退出药丸吗？`n（下次需重新运行 .\start.ps1 启动）",
+      "停止 Gemini LocalFS MCP",
+      [System.Windows.Forms.MessageBoxButtons]::YesNo,
+      [System.Windows.Forms.MessageBoxIcon]::Question
+    )
+    if ($confirm -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+  } finally {
+    $Script:DialogOpen = $false
+  }
+
+  try { $Timer.Stop() } catch {}
+  try {
+    $tsExe = if (Test-Path "C:\Program Files\Tailscale\tailscale.exe") {
+      "C:\Program Files\Tailscale\tailscale.exe"
+    } else {
+      $cmd = Get-Command tailscale -ErrorAction SilentlyContinue
+      if ($cmd) { $cmd.Source } else { $null }
+    }
+    if ($tsExe) {
+      Start-Process -FilePath $tsExe -ArgumentList "funnel reset" -WindowStyle Hidden -ErrorAction SilentlyContinue
+    }
+  } catch {}
+
+  $mcpPort = 8787
+  $cfgPath = Join-Path $ScriptDir "config.json"
+  if ([System.IO.File]::Exists($cfgPath)) {
+    try {
+      $cfg = [System.IO.File]::ReadAllText($cfgPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+      if ($cfg.port) { $mcpPort = [int]$cfg.port }
+    } catch {}
+  }
+
+  try {
+    $PortConns = Get-NetTCPConnection -LocalPort $AdminPort, $mcpPort -State Listen -ErrorAction SilentlyContinue
+    if ($PortConns) {
+      $Pids = $PortConns | Select-Object -ExpandProperty OwningProcess -Unique | Where-Object { $_ -gt 4 }
+      foreach ($pId in $Pids) {
+        Stop-Process -Id $pId -Force -ErrorAction SilentlyContinue
+      }
+    }
+  } catch {}
+
+  $Window.Dispatcher.InvokeShutdown()
 })
 
 # 后台静默重启服务（免终端）

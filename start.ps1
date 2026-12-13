@@ -247,7 +247,7 @@ if ($PopupNow) {
 
 Write-Host ""
 Write-Host "======================================================================" -ForegroundColor Green
-Write-Host "  ✅ Gemini LocalFS MCP v0.2.0 (Workbench) 已后台静默启动！" -ForegroundColor Green
+Write-Host "  ✅ Gemini LocalFS MCP v0.3.0 (Workbench) 已后台静默启动！" -ForegroundColor Green
 Write-Host "======================================================================" -ForegroundColor Green
 Write-Host "  • Gemini 绑定入口 : $PublicOrigin/mcp" -ForegroundColor Yellow
 Write-Host "  • 一次性授权 PIN  : $CurrentPinDisplay" -ForegroundColor Yellow

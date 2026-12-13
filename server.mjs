@@ -20,6 +20,7 @@ const BACKUP_DIR = path.join(DATA_DIR, "backups");
 const TRASH_DIR = path.join(DATA_DIR, "trash");
 const CONFIG_PATH = path.join(SERVER_REAL_DIR, "config.json");
 const SNAPSHOTS_INDEX_PATH = path.join(DATA_DIR, "snapshots-index.json");
+const WORKSPACES_HISTORY_PATH = path.join(DATA_DIR, "workspaces-history.json");
 const GLOBAL_MEMORY_PATH = path.join(DATA_DIR, "memory.md");
 const MASTER_KEY_PATH = path.join(DATA_DIR, "master.key");
 const OAUTH_STATE_PATH = path.join(DATA_DIR, "oauth-state.enc");
@@ -590,6 +591,60 @@ function getSnapshotDiffPreview(snapshotId = "") {
   };
 }
 
+const MAX_WORKSPACE_HISTORY = 6;
+function loadWorkspaceHistory() {
+  const list = [];
+  try {
+    if (fs.existsSync(WORKSPACES_HISTORY_PATH)) {
+      const parsed = JSON.parse(fs.readFileSync(WORKSPACES_HISTORY_PATH, "utf8"));
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          const p = String(item || "").trim();
+          if (p && fs.existsSync(p) && fs.statSync(p).isDirectory()) {
+            const real = fs.realpathSync(p);
+            if (!list.some((x) => x.toLowerCase() === real.toLowerCase())) {
+              list.push(real);
+            }
+          }
+        }
+      }
+    }
+  } catch {}
+  if (!list.some((x) => x.toLowerCase() === WORKSPACE_REAL.toLowerCase())) {
+    list.unshift(WORKSPACE_REAL);
+  }
+  return list.slice(0, MAX_WORKSPACE_HISTORY);
+}
+let recentWorkspaces = loadWorkspaceHistory();
+
+function saveWorkspaceHistory() {
+  try {
+    fs.writeFileSync(
+      WORKSPACES_HISTORY_PATH,
+      JSON.stringify(recentWorkspaces.slice(0, MAX_WORKSPACE_HISTORY), null, 2),
+      "utf8"
+    );
+  } catch {}
+}
+
+function recordWorkspaceHistory(dirPath) {
+  const real = String(dirPath || "").trim();
+  if (!real) return;
+  recentWorkspaces = [
+    real,
+    ...recentWorkspaces.filter((x) => x.toLowerCase() !== real.toLowerCase()),
+  ].slice(0, MAX_WORKSPACE_HISTORY);
+  saveWorkspaceHistory();
+}
+
+function removeWorkspaceHistory(dirPath) {
+  const target = String(dirPath || "").trim().toLowerCase();
+  if (!target || target === WORKSPACE_REAL.toLowerCase()) return;
+  recentWorkspaces = recentWorkspaces.filter((x) => x.toLowerCase() !== target);
+  saveWorkspaceHistory();
+  notifyOverlay("sync");
+}
+
 function switchWorkspaceDir(rawDir) {
   const input = String(rawDir || "").trim();
   if (!input) throw new Error("工作区路径不能为空");
@@ -608,6 +663,7 @@ function switchWorkspaceDir(rawDir) {
 
   WORKSPACE_REAL = realDir;
   CONFIG.workspaceDir = realDir;
+  recordWorkspaceHistory(realDir);
   try {
     let fileCfg = {};
     if (fs.existsSync(CONFIG_PATH)) {
@@ -1271,6 +1327,7 @@ function getPanelSnapshot(focusApprovalId = "", includeLocalSecretInfo = false) 
     permissionMode: currentPermissionMode,
     modes: Object.values(PERMISSION_MODES),
     workspaceDir: WORKSPACE_REAL,
+    recentWorkspaces: recentWorkspaces.slice(0, MAX_WORKSPACE_HISTORY),
     trustedDirs: Array.from(trustedDirs.values()),
     pendingApprovals: pendingList,
     focusApprovalId: focusApprovalId || (pendingList[0]?.id ?? ""),
@@ -5076,6 +5133,18 @@ const localAdminServer = http.createServer(async (req, res) => {
           JSON.stringify({
             ok: true,
             message: `已切换默认工作区: ${newDir}`,
+            snapshot: getPanelSnapshot("", true),
+          })
+        );
+        return;
+      }
+      if (body.action === "remove_workspace_history") {
+        removeWorkspaceHistory(body.dir);
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            message: "已从常用工作区移除",
             snapshot: getPanelSnapshot("", true),
           })
         );
