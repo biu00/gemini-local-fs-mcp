@@ -271,7 +271,23 @@ function recordFileSnapshot({
   return entry;
 }
 
+function renameCaseOnlySafeSync(srcPath, destPath) {
+  try {
+    fs.renameSync(srcPath, destPath);
+  } catch {
+    const tmpPath = `${srcPath}.__case_tmp_${crypto.randomBytes(4).toString("hex")}`;
+    fs.renameSync(srcPath, tmpPath);
+    fs.renameSync(tmpPath, destPath);
+  }
+}
+
 function moveFileSafeCrossVolume(fromPath, toPath) {
+  if (fromPath.toLowerCase() === toPath.toLowerCase()) {
+    if (fromPath !== toPath) {
+      renameCaseOnlySafeSync(fromPath, toPath);
+    }
+    return;
+  }
   fs.mkdirSync(path.dirname(toPath), { recursive: true });
   try {
     fs.renameSync(fromPath, toPath);
@@ -337,6 +353,36 @@ function undoSnapshotEntry(snapshotId = "") {
   return entry;
 }
 
+function decodeTextBufferSafe(buf) {
+  if (!Buffer.isBuffer(buf)) {
+    return { isBinary: false, encoding: "utf8", hasUtf8Bom: false, text: String(buf || "") };
+  }
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    const body = buf.subarray(3);
+    if (body.includes(0)) return { isBinary: true, encoding: null, hasUtf8Bom: false, text: "" };
+    return { isBinary: false, encoding: "utf8-bom", hasUtf8Bom: true, text: body.toString("utf8") };
+  }
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+    // Windows PowerShell 5.1 Out-File / > 默认生成的 UTF-16LE BOM 文本
+    const body = buf.subarray(2);
+    return { isBinary: false, encoding: "utf16le", hasUtf8Bom: false, text: body.toString("utf16le") };
+  }
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+    // UTF-16BE BOM 文本
+    const body = buf.subarray(2);
+    const swapped = Buffer.allocUnsafe(body.length - (body.length % 2));
+    for (let i = 0; i + 1 < body.length; i += 2) {
+      swapped[i] = body[i + 1];
+      swapped[i + 1] = body[i];
+    }
+    return { isBinary: false, encoding: "utf16be", hasUtf8Bom: false, text: swapped.toString("utf16le") };
+  }
+  if (buf.includes(0)) {
+    return { isBinary: true, encoding: null, hasUtf8Bom: false, text: "" };
+  }
+  return { isBinary: false, encoding: "utf8", hasUtf8Bom: false, text: buf.toString("utf8") };
+}
+
 function readDiffTextSafe(filePath, maxBytes = 512 * 1024) {
   if (!filePath || !fs.existsSync(filePath)) {
     return { ok: false, missing: true, text: "", reason: "文件或备份不存在" };
@@ -354,10 +400,11 @@ function readDiffTextSafe(filePath, maxBytes = 512 * 1024) {
     };
   }
   const buf = fs.readFileSync(filePath);
-  if (buf.includes(0)) {
+  const decoded = decodeTextBufferSafe(buf);
+  if (decoded.isBinary) {
     return { ok: false, missing: false, text: "", reason: "二进制文件不支持文本差异预览" };
   }
-  return { ok: true, missing: false, text: buf.toString("utf8") };
+  return { ok: true, missing: false, text: decoded.text };
 }
 
 function computeCompactDiff(beforeText, afterText, contextLines = 2, maxOutputLines = 160) {
@@ -552,6 +599,26 @@ function getSnapshotDiffPreview(snapshotId = "") {
       if (curRead.ok) afterText = curRead.text;
       note = "该删除操作已撤销恢复";
     }
+  } else if (entry.tool === "move_file" && !entry.existedBefore) {
+    // 纯移动/重命名（未覆盖旧文件）：文件内容本身未发生增删
+    const probePath =
+      entry.reverted && entry.sourcePath && fs.existsSync(entry.sourcePath)
+        ? entry.sourcePath
+        : entry.targetPath;
+    if (probePath && fs.existsSync(probePath)) {
+      const movedRead = readDiffTextSafe(probePath);
+      if (movedRead.ok) {
+        beforeText = movedRead.text;
+        afterText = movedRead.text;
+      } else {
+        note = movedRead.reason;
+      }
+    }
+    note = entry.reverted
+      ? note
+        ? `${note}；该移动/重命名已撤销移回原位`
+        : "该移动/重命名已撤销移回原位"
+      : note || "纯路径移动/重命名（文件内容未改动）";
   } else {
     if (entry.existedBefore) {
       const bakRead = readDiffTextSafe(entry.backupPath);
@@ -572,7 +639,11 @@ function getSnapshotDiffPreview(snapshotId = "") {
       }
     }
 
-    const afterPath = nextNewerBackup || entry.targetPath;
+    const fallbackAfter =
+      entry.tool === "move_file" && entry.reverted && entry.sourcePath && fs.existsSync(entry.sourcePath)
+        ? entry.sourcePath
+        : entry.targetPath;
+    const afterPath = nextNewerBackup || fallbackAfter;
     if (fs.existsSync(afterPath)) {
       const afterRead = readDiffTextSafe(afterPath);
       if (afterRead.ok) {
@@ -791,9 +862,15 @@ function buildToolTitleMap() {
     get_workspace_info: "查看工作区信息",
     list_directory: "列出目录",
     read_file: "读取文件",
+    read_multiple_files: "批量读取文件",
+    read_media_file: "读取图片/音频",
+    get_file_info: "获取文件属性与哈希",
     write_file: "写入文件",
+    create_directory: "新建文件夹",
+    move_file: "移动/重命名/复制",
     edit_file: "局部编辑文件",
     delete_file: "安全删除文件",
+    compare_files: "对比文件差异",
     search_files: "搜索文件",
     run_command: "执行本机命令",
     get_directory_tree: "获取目录树",
@@ -1136,7 +1213,22 @@ function assertNotHardBlocked(rawInput, candidateAbs, resolvedRealProbe, isWrite
   }
 }
 
-function resolveRealTargetPath(candidateAbs) {
+function resolveRealTargetPath(candidateAbs, preserveLeafCase = false) {
+  if (preserveLeafCase && fs.existsSync(candidateAbs)) {
+    try {
+      const lstat = fs.lstatSync(candidateAbs);
+      if (!lstat.isSymbolicLink()) {
+        const parent = path.dirname(candidateAbs);
+        if (parent !== candidateAbs) {
+          const realParent = fs.existsSync(parent) ? fs.realpathSync(parent) : parent;
+          return {
+            realProbe: fs.realpathSync(candidateAbs),
+            effectiveTarget: path.join(realParent, path.basename(candidateAbs)),
+          };
+        }
+      }
+    } catch {}
+  }
   let probe = candidateAbs;
   const tailSegments = [];
   while (!fs.existsSync(probe)) {
@@ -1233,7 +1325,14 @@ function createOrReuseApproval({ toolName, isWrite, targetPath, reason, summary,
   return approval;
 }
 
-function authorizeFileAccess({ userPath = ".", isWrite = false, toolName, summary = "", peekOnly = false }) {
+function authorizeFileAccess({
+  userPath = ".",
+  isWrite = false,
+  toolName,
+  summary = "",
+  peekOnly = false,
+  preserveLeafCase = false,
+}) {
   if (typeof userPath !== "string" || userPath.trim() === "") {
     userPath = ".";
   }
@@ -1241,9 +1340,10 @@ function authorizeFileAccess({ userPath = ".", isWrite = false, toolName, summar
     ? path.resolve(userPath)
     : path.resolve(WORKSPACE_REAL, userPath);
 
-  const { realProbe, effectiveTarget } = resolveRealTargetPath(candidate);
+  const { realProbe, effectiveTarget } = resolveRealTargetPath(candidate, preserveLeafCase);
 
   // 第一关：绝对安全红线（任何模式、任何审批均不可逾越）
+  assertNotHardBlocked(userPath, candidate, realProbe, isWrite);
   assertNotHardBlocked(userPath, candidate, effectiveTarget, isWrite);
 
   // 第二关：检查是否已有用户刚刚点过批准的单次通行证
@@ -1396,8 +1496,11 @@ function extractZipEntriesSafe(zipBuf, filterFn) {
   const minSearch = Math.max(0, zipBuf.length - 65558);
   for (let i = zipBuf.length - 22; i >= minSearch; i--) {
     if (zipBuf.readUInt32LE(i) === 0x06054b50) {
-      eocdOffset = i;
-      break;
+      const commentLen = zipBuf.readUInt16LE(i + 20);
+      if (i + 22 + commentLen <= zipBuf.length) {
+        eocdOffset = i;
+        break;
+      }
     }
   }
   if (eocdOffset < 0) {
@@ -1505,7 +1608,8 @@ function extractOfficeDocumentText(absPath, ext) {
       (name) =>
         name === "xl/sharedStrings.xml" ||
         name === "xl/workbook.xml" ||
-        /^xl\/worksheets\/sheet\d+\.xml$/.test(name)
+        name === "xl/_rels/workbook.xml.rels" ||
+        /^xl\/worksheets\/[^/]+\.xml$/.test(name)
     );
     const sharedStrings = [];
     const ssXml = entries.get("xl/sharedStrings.xml") || "";
@@ -1516,26 +1620,65 @@ function extractOfficeDocumentText(absPath, ext) {
       sharedStrings.push(inner);
     }
 
-    const sheetNames = [];
-    const wbXml = entries.get("xl/workbook.xml") || "";
-    const shRegex = /<sheet\b[^>]*?\bname="([^"]*)"[^>]*>/g;
-    let shMatch;
-    while ((shMatch = shRegex.exec(wbXml)) !== null) {
-      sheetNames.push(decodeXmlEntities(shMatch[1]));
+    const relTargetById = new Map();
+    const relsXml = entries.get("xl/_rels/workbook.xml.rels") || "";
+    const relTagRegex = /<Relationship\b([^>]*?)\/?>/g;
+    let relM;
+    while ((relM = relTagRegex.exec(relsXml)) !== null) {
+      const attrs = relM[1] || "";
+      const idM = attrs.match(/\bId=(?:"([^"]*)"|'([^']*)')/);
+      const tgtM = attrs.match(/\bTarget=(?:"([^"]*)"|'([^']*)')/);
+      const rid = idM ? idM[1] ?? idM[2] : "";
+      let tgt = tgtM ? tgtM[1] ?? tgtM[2] : "";
+      if (rid && tgt) {
+        tgt = tgt.replace(/^\/+/, "");
+        if (!tgt.startsWith("xl/")) tgt = `xl/${tgt}`;
+        relTargetById.set(rid, tgt);
+      }
     }
 
-    const sheetKeys = Array.from(entries.keys())
-      .filter((k) => /^xl\/worksheets\/sheet\d+\.xml$/.test(k))
+    const orderedSheets = [];
+    const wbXml = entries.get("xl/workbook.xml") || "";
+    const shRegex = /<sheet\b([^>]*?)\/?>/g;
+    let shMatch;
+    while ((shMatch = shRegex.exec(wbXml)) !== null) {
+      const attrs = shMatch[1] || "";
+      const nameM = attrs.match(/\bname=(?:"([^"]*)"|'([^']*)')/);
+      const ridM = attrs.match(/\b(?:r:id|id)=(?:"([^"]*)"|'([^']*)')/i);
+      const sName = nameM ? decodeXmlEntities(nameM[1] ?? nameM[2]) : "";
+      const rid = ridM ? ridM[1] ?? ridM[2] : "";
+      const mappedKey = rid && relTargetById.has(rid) ? relTargetById.get(rid) : "";
+      orderedSheets.push({ name: sName, key: mappedKey });
+    }
+
+    const fallbackKeys = Array.from(entries.keys())
+      .filter((k) => /^xl\/worksheets\/[^/]+\.xml$/.test(k))
       .sort((a, b) => {
-        const na = parseInt(a.match(/sheet(\d+)\.xml/)[1], 10);
-        const nb = parseInt(b.match(/sheet(\d+)\.xml/)[1], 10);
-        return na - nb;
+        const ma = a.match(/sheet(\d+)\.xml/i);
+        const mb = b.match(/sheet(\d+)\.xml/i);
+        if (ma && mb) return parseInt(ma[1], 10) - parseInt(mb[1], 10);
+        return a.localeCompare(b);
       });
 
+    const resolvedSheets = [];
+    const usedKeys = new Set();
+    orderedSheets.forEach((sh, idx) => {
+      const key = sh.key && entries.has(sh.key) ? sh.key : fallbackKeys[idx] || "";
+      if (key && entries.has(key) && !usedKeys.has(key)) {
+        usedKeys.add(key);
+        resolvedSheets.push({ key, title: sh.name || `Sheet${resolvedSheets.length + 1}` });
+      }
+    });
+    for (const fk of fallbackKeys) {
+      if (!usedKeys.has(fk)) {
+        usedKeys.add(fk);
+        resolvedSheets.push({ key: fk, title: `Sheet${resolvedSheets.length + 1}` });
+      }
+    }
+
     const outSections = [];
-    sheetKeys.forEach((key, sIdx) => {
+    resolvedSheets.forEach(({ key, title }, sIdx) => {
       const xml = entries.get(key) || "";
-      const title = sheetNames[sIdx] || `Sheet${sIdx + 1}`;
       const rowsOut = [`## [Sheet ${sIdx + 1}] ${title}`];
       const rowRegex = /<row\b[^>]*>([\s\S]*?)<\/row>/g;
       let rMatch;
@@ -1626,19 +1769,20 @@ function readTextOrOfficeUnified(absPath) {
     );
   }
   const buf = fs.readFileSync(absPath);
-  if (buf.includes(0)) {
+  const decoded = decodeTextBufferSafe(buf);
+  if (decoded.isBinary) {
     throw new Error(
-      "检测到二进制文件。若为图片/音频请改用 read_media_file 工具；read_file 仅支持 UTF-8 文本与 .docx/.xlsx/.pptx 文档"
+      "检测到二进制文件。若为图片/音频请改用 read_media_file 工具；read_file 仅支持文本文件与 .docx/.xlsx/.pptx 文档"
     );
   }
-  return { text: buf.toString("utf8"), extractedFormat: null };
+  return { text: decoded.text, extractedFormat: null };
 }
 
 function readTailLinesWindowSync(absPath, tailLinesCount) {
   const stat = fs.statSync(absPath);
   const windowBytes = Math.min(stat.size, CONFIG.maxFileBytes);
   if (windowBytes === 0) {
-    return { lines: [], startLineLabel: 1, totalKnown: true, totalLines: 0 };
+    return { lines: [], startLine: 1, totalKnown: true, totalLines: 0 };
   }
   const startOffset = stat.size - windowBytes;
   const buf = Buffer.allocUnsafe(windowBytes);
@@ -1648,14 +1792,30 @@ function readTailLinesWindowSync(absPath, tailLinesCount) {
   } finally {
     fs.closeSync(fd);
   }
-  if (buf.includes(0)) {
-    throw new Error("检测到二进制文件，无法按文本行读取尾部");
-  }
-  let text = buf.toString("utf8");
-  if (startOffset > 0) {
-    // 丢弃截断在半截的第一行，保证每一行完整
+  let text = "";
+  if (startOffset === 0) {
+    const decoded = decodeTextBufferSafe(buf);
+    if (decoded.isBinary) {
+      throw new Error("检测到二进制文件，无法按文本行读取尾部");
+    }
+    text = decoded.text;
+  } else {
+    if (buf.includes(0)) {
+      throw new Error("检测到二进制文件，无法按文本行读取尾部");
+    }
+    text = buf.toString("utf8");
+    // 丢弃截断在半截的第一行（同时消除 UTF-8 多字节字符被窗口切开产生的首字符替换符），保证每一行完整
     const firstNl = text.indexOf("\n");
-    if (firstNl >= 0) text = text.slice(firstNl + 1);
+    if (firstNl >= 0) {
+      text = text.slice(firstNl + 1);
+    } else {
+      text = text.replace(/^\uFFFD+/, "");
+    }
+  }
+  // 日志文件末尾通常带换行符：剥离末尾单个空行结尾，使 tail_lines: N 返回真实的最后 N 行内容
+  text = text.replace(/\r?\n$/, "");
+  if (text === "") {
+    return { lines: [], startLine: 1, totalKnown: startOffset === 0, totalLines: 0 };
   }
   const allWindowLines = text.split(/\r?\n/);
   const take = Math.min(allWindowLines.length, Math.max(1, Math.min(2000, tailLinesCount)));
@@ -1920,6 +2080,7 @@ function getPanelSnapshot(focusApprovalId = "", includeLocalSecretInfo = false) 
       time: s.time,
       tool: s.tool,
       displayPath: s.displayPath,
+      ...(s.sourceDisplayPath ? { sourceDisplayPath: s.sourceDisplayPath } : {}),
       existedBefore: Boolean(s.existedBefore),
       reverted: Boolean(s.reverted),
     })),
@@ -2016,12 +2177,16 @@ function applyUserControlDecision(params) {
       };
     }
 
-    // 命令类审批的 targetPath 是命令文本而非文件路径：跳过路径红线二次校验，且不提供“信任目录”升级
-    const isCommandApproval = item.kind === "run_command" || item.toolName === "run_command";
+    // 非普通文件路径的虚拟审批项（如 run_command 命令执行、global_memory 全局记忆写入）：
+    // 跳过路径红线二次校验，且不提供“信任目录”升级
+    const isVirtualApproval =
+      item.kind === "run_command" ||
+      item.toolName === "run_command" ||
+      item.kind === "global_memory";
     const effectiveAction =
-      action === "approve_dir" && isCommandApproval ? "approve_once" : action;
+      action === "approve_dir" && isVirtualApproval ? "approve_once" : action;
 
-    if (!isCommandApproval) {
+    if (!isVirtualApproval) {
       assertNotHardBlocked(item.targetPath, item.targetPath, item.targetPath, item.isWrite);
     }
 
@@ -2043,9 +2208,9 @@ function applyUserControlDecision(params) {
     );
 
     if (effectiveAction === "approve_dir") {
-      const dirToTrust = fs.realpathSync(
-        fs.existsSync(item.parentDir) ? item.parentDir : WORKSPACE_REAL
-      );
+      const rawDirCandidate = item.parentDir ? path.resolve(item.parentDir) : WORKSPACE_REAL;
+      const { realProbe, effectiveTarget: dirToTrust } = resolveRealTargetPath(rawDirCandidate);
+      assertNotHardBlocked(dirToTrust, dirToTrust, realProbe, false);
       assertNotHardBlocked(dirToTrust, dirToTrust, dirToTrust, false);
       const normDir = path.resolve(dirToTrust).toLowerCase();
       setBoundedMap(
@@ -2830,7 +2995,7 @@ const TOOLS = [
     name: "list_snapshots",
     title: "查看可回滚快照",
     description:
-      "列出最近通过 write_file / edit_file / delete_file 留下的本地自动快照记录，可用于确认可撤销的改动列表。",
+      "列出最近通过 write_file / edit_file / delete_file / move_file 留下的本地自动快照记录，可用于确认可撤销的改动列表。",
     inputSchema: {
       type: "object",
       properties: {
@@ -2854,7 +3019,7 @@ const TOOLS = [
     name: "undo_file_change",
     title: "撤销文件修改",
     description:
-      "根据快照 ID（省略时自动撤销最近一条未撤销的修改）恢复被 write_file / edit_file / delete_file 修改或删除的文件。",
+      "根据快照 ID（省略时自动撤销最近一条未撤销的修改）恢复被 write_file / edit_file / delete_file / move_file 修改、移动或删除的文件。",
     inputSchema: {
       type: "object",
       properties: {
@@ -3351,10 +3516,11 @@ async function executeMcpTool(name, rawArgs = {}, toolContext = {}) {
         }
         if (lstat.size <= CONFIG.maxFileBytes) {
           const buf = fs.readFileSync(target);
-          const isBin = buf.includes(0);
-          info.isBinary = isBin;
-          if (!isBin) {
-            const txt = buf.toString("utf8");
+          const decoded = decodeTextBufferSafe(buf);
+          info.isBinary = decoded.isBinary;
+          if (!decoded.isBinary) {
+            info.encoding = decoded.encoding;
+            const txt = decoded.text;
             const hasCrlf = txt.includes("\r\n");
             const stripped = txt.replace(/\r\n/g, "");
             const hasLf = stripped.includes("\n");
@@ -3491,10 +3657,14 @@ async function executeMcpTool(name, rawArgs = {}, toolContext = {}) {
       }
 
       const buf = fs.readFileSync(target);
-      if (buf.includes(0)) {
+      const decoded = decodeTextBufferSafe(buf);
+      if (decoded.isBinary) {
         throw new Error("检测到二进制文件，禁止使用文本替换工具修改");
       }
-      const original = buf.toString("utf8");
+      if (decoded.encoding === "utf16le" || decoded.encoding === "utf16be") {
+        throw new Error(`目标文件为 ${decoded.encoding.toUpperCase()} 编码，为避免静默改变编码格式，请使用 write_file 显式重写`);
+      }
+      const original = decoded.text;
 
       let updated = original;
       let totalReplacements = 0;
@@ -3550,7 +3720,8 @@ async function executeMcpTool(name, rawArgs = {}, toolContext = {}) {
       }
 
       const backup = backupFileIfExists(target);
-      fs.writeFileSync(target, updated, "utf8");
+      const finalWriteText = decoded.hasUtf8Bom ? `\uFEFF${updated}` : updated;
+      fs.writeFileSync(target, finalWriteText, "utf8");
       const snapEntry = recordFileSnapshot({
         tool: "edit_file",
         targetPath: target,
@@ -3649,6 +3820,7 @@ async function executeMcpTool(name, rawArgs = {}, toolContext = {}) {
         toolName: "move_file",
         summary: `${actionLabel}至 ${args.destination_path}`,
         peekOnly: true,
+        preserveLeafCase: true,
       });
 
       const srcTarget = authorizeFileAccess({
@@ -3662,13 +3834,18 @@ async function executeMcpTool(name, rawArgs = {}, toolContext = {}) {
         isWrite: true,
         toolName: "move_file",
         summary: `${actionLabel}目标路径`,
+        preserveLeafCase: true,
       });
 
       if (!fs.existsSync(srcTarget)) {
         throw new Error(`源路径不存在: ${args.source_path}`);
       }
-      if (srcTarget.toLowerCase() === destTarget.toLowerCase()) {
+      if (srcTarget === destTarget) {
         throw new Error("源路径与目标路径相同，无需操作");
+      }
+      const isCaseOnlyRename = srcTarget.toLowerCase() === destTarget.toLowerCase();
+      if (isCaseOnlyRename && isCopy) {
+        throw new Error("不能将文件原地复制覆盖自身");
       }
 
       const srcLstat = fs.lstatSync(srcTarget);
@@ -3679,7 +3856,7 @@ async function executeMcpTool(name, rawArgs = {}, toolContext = {}) {
         if (isCopy) {
           throw new Error("copy: true 仅支持复制单个普通文件，不支持整目录复制");
         }
-        if (isInsideDir(destTarget, srcTarget)) {
+        if (!isCaseOnlyRename && isInsideDir(destTarget, srcTarget)) {
           throw new Error("无法将文件夹移动到它自身的子目录中");
         }
         for (const protectedZone of [...HARD_BLOCKED_BOTH_DIRS, ...HARD_BLOCKED_WRITE_DIRS, WORKSPACE_REAL]) {
@@ -3687,11 +3864,15 @@ async function executeMcpTool(name, rawArgs = {}, toolContext = {}) {
             throw new Error("安全红线拦截：禁止整体移动当前主工作区或包含核心安全禁区的上级目录");
           }
         }
-        if (fs.existsSync(destTarget)) {
+        if (!isCaseOnlyRename && fs.existsSync(destTarget)) {
           throw new Error(`目标路径已存在，无法覆盖移动文件夹: ${args.destination_path}`);
         }
-        fs.mkdirSync(path.dirname(destTarget), { recursive: true });
-        fs.renameSync(srcTarget, destTarget);
+        if (isCaseOnlyRename) {
+          renameCaseOnlySafeSync(srcTarget, destTarget);
+        } else {
+          fs.mkdirSync(path.dirname(destTarget), { recursive: true });
+          fs.renameSync(srcTarget, destTarget);
+        }
         pushAuditLog({
           type: "directory_moved",
           from: formatDisplayPath(srcTarget),
@@ -3721,7 +3902,7 @@ async function executeMcpTool(name, rawArgs = {}, toolContext = {}) {
         throw new Error("仅支持移动或复制普通文件");
       }
 
-      const destExisted = fs.existsSync(destTarget);
+      const destExisted = !isCaseOnlyRename && fs.existsSync(destTarget);
       if (destExisted) {
         const destLstat = fs.lstatSync(destTarget);
         if (destLstat.isDirectory() || destLstat.isSymbolicLink()) {
@@ -3736,6 +3917,8 @@ async function executeMcpTool(name, rawArgs = {}, toolContext = {}) {
       fs.mkdirSync(path.dirname(destTarget), { recursive: true });
       if (isCopy) {
         fs.copyFileSync(srcTarget, destTarget);
+      } else if (isCaseOnlyRename) {
+        renameCaseOnlySafeSync(srcTarget, destTarget);
       } else {
         moveFileSafeCrossVolume(srcTarget, destTarget);
       }
@@ -4015,8 +4198,9 @@ async function executeMcpTool(name, rawArgs = {}, toolContext = {}) {
             if (lstat.size > 512 * 1024) continue;
             try {
               const buf = fs.readFileSync(full);
-              if (buf.includes(0)) continue;
-              const lines = buf.toString("utf8").split(/\r?\n/);
+              const decoded = decodeTextBufferSafe(buf);
+              if (decoded.isBinary) continue;
+              const lines = decoded.text.split(/\r?\n/);
               for (let i = 0; i < lines.length; i++) {
                 if (matchLineText(lines[i])) {
                   const hit = {
@@ -4085,12 +4269,14 @@ async function executeMcpTool(name, rawArgs = {}, toolContext = {}) {
       }
 
       const cwdInput = String(args.cwd || ".").trim() || ".";
-      const cwdAbs = path.isAbsolute(cwdInput)
+      const cwdCandidate = path.isAbsolute(cwdInput)
         ? path.resolve(cwdInput)
         : path.resolve(WORKSPACE_REAL, cwdInput);
-      if (!fs.existsSync(cwdAbs) || !fs.statSync(cwdAbs).isDirectory()) {
+      if (!fs.existsSync(cwdCandidate) || !fs.statSync(cwdCandidate).isDirectory()) {
         throw new Error(`工作目录不存在: ${cwdInput}`);
       }
+      const cwdAbs = fs.realpathSync(cwdCandidate);
+      assertNotHardBlocked(cwdInput, cwdCandidate, cwdAbs, false);
 
       let timeoutMs = RUN_COMMAND_DEFAULT_TIMEOUT_MS;
       if (args.timeout_ms !== undefined) {
@@ -4209,32 +4395,48 @@ async function executeMcpTool(name, rawArgs = {}, toolContext = {}) {
 
       function walkTree(dir, depth, prefix) {
         if (depth > maxDepth || truncated) return;
-        let items = [];
+        let rawEntries = [];
         try {
-          items = fs.readdirSync(dir, { withFileTypes: true });
+          rawEntries = fs.readdirSync(dir, { withFileTypes: true });
         } catch {
           return;
         }
-        items = items
-          .filter((d) => !IGNORED_SCAN_DIRS.has(d.name))
-          .sort((a, b) => {
-            if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
-            return a.name.localeCompare(b.name);
-          });
+        const safeItems = [];
+        for (const d of rawEntries) {
+          if (IGNORED_SCAN_DIRS.has(d.name)) continue;
+          const full = path.join(dir, d.name);
+          let lstat;
+          try {
+            lstat = fs.lstatSync(full);
+          } catch {
+            continue;
+          }
+          // 跳过符号链接/目录联接与核心安全禁区，与 list_directory / search_files 保持一致护栏
+          if (lstat.isSymbolicLink()) continue;
+          try {
+            assertNotHardBlocked(full, full, full, false);
+          } catch {
+            continue;
+          }
+          safeItems.push({ name: d.name, full, isDir: lstat.isDirectory() });
+        }
+        safeItems.sort((a, b) => {
+          if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
+          return a.name.localeCompare(b.name);
+        });
 
-        for (let i = 0; i < items.length; i++) {
+        for (let i = 0; i < safeItems.length; i++) {
           if (count >= maxEntries) {
             truncated = true;
             return;
           }
-          const item = items[i];
-          const isLast = i === items.length - 1;
+          const item = safeItems[i];
+          const isLast = i === safeItems.length - 1;
           const branch = isLast ? "└── " : "├── ";
-          const full = path.join(dir, item.name);
           count++;
-          if (item.isDirectory()) {
+          if (item.isDir) {
             lines.push(`${prefix}${branch}${item.name}/`);
-            walkTree(full, depth + 1, prefix + (isLast ? "    " : "│   "));
+            walkTree(item.full, depth + 1, prefix + (isLast ? "    " : "│   "));
           } else {
             lines.push(`${prefix}${branch}${item.name}`);
           }
@@ -4258,6 +4460,7 @@ async function executeMcpTool(name, rawArgs = {}, toolContext = {}) {
         time: s.time,
         tool: s.tool,
         path: s.displayPath,
+        ...(s.sourceDisplayPath ? { from: s.sourceDisplayPath } : {}),
         existedBefore: s.existedBefore,
         reverted: s.reverted,
       }));
@@ -4276,13 +4479,41 @@ async function executeMcpTool(name, rawArgs = {}, toolContext = {}) {
       if (!targetEntry) {
         throw new Error(snapId ? `未找到可回滚的快照: ${snapId}` : "当前没有可回滚的文件修改记录");
       }
-      // 复用标准写权限审批（只读模式或工作区外文件照常审批）
+      // 复用标准写权限审批（move_file 回滚涉及目标与源双端路径，采用双端 peekOnly 预检）
+      const needsDualAuth =
+        targetEntry.tool === "move_file" &&
+        targetEntry.sourcePath &&
+        targetEntry.sourcePath.toLowerCase() !== targetEntry.targetPath.toLowerCase();
+      if (needsDualAuth) {
+        authorizeFileAccess({
+          userPath: targetEntry.targetPath,
+          isWrite: true,
+          toolName: "undo_file_change",
+          summary: `回滚快照 #${targetEntry.id} (${targetEntry.tool})`,
+          peekOnly: true,
+        });
+        authorizeFileAccess({
+          userPath: targetEntry.sourcePath,
+          isWrite: true,
+          toolName: "undo_file_change",
+          summary: `移回原路径 ${targetEntry.sourceDisplayPath || targetEntry.sourcePath}`,
+          peekOnly: true,
+        });
+      }
       authorizeFileAccess({
         userPath: targetEntry.targetPath,
         isWrite: true,
         toolName: "undo_file_change",
         summary: `回滚快照 #${targetEntry.id} (${targetEntry.tool})`,
       });
+      if (needsDualAuth) {
+        authorizeFileAccess({
+          userPath: targetEntry.sourcePath,
+          isWrite: true,
+          toolName: "undo_file_change",
+          summary: `移回原路径 ${targetEntry.sourceDisplayPath || targetEntry.sourcePath}`,
+        });
+      }
       const reverted = undoSnapshotEntry(targetEntry.id);
       return {
         content: [
@@ -4366,11 +4597,13 @@ async function executeMcpTool(name, rawArgs = {}, toolContext = {}) {
           isError: false,
         };
       } else {
-        if (currentPermissionMode === "read_only") {
+        const globalMemGrantKey = path.resolve(WORKSPACE_REAL, ".global-memory-write-grant").toLowerCase();
+        if (currentPermissionMode === "read_only" && !consumeMatchingGrant(globalMemGrantKey, true)) {
           const approval = createOrReuseApproval({
             toolName: "save_memory",
-            targetPath: GLOBAL_MEMORY_PATH,
-            normTarget: GLOBAL_MEMORY_PATH.toLowerCase(),
+            kind: "global_memory",
+            targetPath: "跨项目全局记忆 (.data/memory.md)",
+            normKey: globalMemGrantKey,
             isWrite: true,
             reason: "当前为只读模式，写入全局记忆需要确认",
             summary: `${isAppend ? "追加" : "覆盖"}跨项目全局记忆`,
@@ -5528,7 +5761,15 @@ async function handleJsonRpcMessage(msg, rpcContext = {}) {
         let task = null;
         if (!isInternalUiCall) {
           totalToolCalls += 1;
-          const targetHint = String(toolArgs?.path || toolArgs?.command || toolArgs?.query || "");
+          const targetHint = String(
+            toolArgs?.path ||
+              toolArgs?.command ||
+              toolArgs?.query ||
+              (toolArgs?.source_path ? `${toolArgs.source_path} -> ${toolArgs.destination_path || ""}` : "") ||
+              (toolArgs?.left_path ? `${toolArgs.left_path} <> ${toolArgs.right_path || ""}` : "") ||
+              (Array.isArray(toolArgs?.paths) ? `${toolArgs.paths[0] || ""} (+${toolArgs.paths.length})` : "") ||
+              ""
+          );
           task = beginActiveTask({
             toolName,
             target: targetHint,
@@ -5553,103 +5794,89 @@ async function handleJsonRpcMessage(msg, rpcContext = {}) {
           },
         };
 
-        try {
-          const callResult = await executeMcpTool(toolName, toolArgs, toolContext);
-          if (task) endActiveTask(task.id, { status: callResult?.isError ? "error" : "ok" });
-          return {
-            jsonrpc: "2.0",
-            id,
-            result: callResult,
-          };
-        } catch (toolErr) {
-          if (toolErr instanceof ApprovalRequiredError) {
-            const ap = toolErr.approval;
-            // 当本机原生输入框悬浮窗在线时，立即在 Gemini 输入框正上方弹出卡片并挂起等待用户点击！
-            if (isOverlayDaemonOnline()) {
-              if (task) {
-                updateActiveTask(task.id, {
-                  stage: "等待本机悬浮窗审批",
-                  target: formatDisplayPath(ap.targetPath),
-                });
-              }
-              notifyOverlay("show_approval", ap.id);
-              sendClientProgress(0, `等待用户在本机悬浮窗确认审批 #${ap.id} (${ap.toolName})`);
-              console.log(`[悬浮窗唤醒] 已在输入框上方弹出审批 #${ap.id}，正在等待用户点击...`);
-              const decision = await waitForApprovalDecision(ap.id, 55_000);
-              if (decision === "approved") {
+        // 支持多文件/双路径工具（如 move_file、compare_files、read_multiple_files）连续多步实时审批链
+        const MAX_APPROVAL_CHAIN = 25;
+        for (let attempt = 0; attempt <= MAX_APPROVAL_CHAIN; attempt++) {
+          try {
+            const callResult = await executeMcpTool(toolName, toolArgs, toolContext);
+            if (task) endActiveTask(task.id, { status: callResult?.isError ? "error" : "ok" });
+            return {
+              jsonrpc: "2.0",
+              id,
+              result: callResult,
+            };
+          } catch (toolErr) {
+            if (toolErr instanceof ApprovalRequiredError && attempt < MAX_APPROVAL_CHAIN) {
+              const ap = toolErr.approval;
+              // 当本机原生输入框悬浮窗在线时，立即在 Gemini 输入框正上方弹出卡片并挂起等待用户点击！
+              if (isOverlayDaemonOnline()) {
                 if (task) {
-                  updateActiveTask(task.id, { stage: "已获批，继续执行" });
+                  updateActiveTask(task.id, {
+                    stage: "等待本机悬浮窗审批",
+                    target: formatDisplayPath(ap.targetPath),
+                  });
                 }
-                sendClientProgress(1, `已获得用户放行 #${ap.id}，正在继续执行 ${toolName}...`);
-                try {
-                  const resumedResult = await executeMcpTool(toolName, toolArgs, toolContext);
-                  if (task) endActiveTask(task.id, { status: resumedResult?.isError ? "error" : "ok" });
-                  return {
-                    jsonrpc: "2.0",
-                    id,
-                    result: resumedResult,
-                  };
-                } catch (retryErr) {
-                  if (task) endActiveTask(task.id, { status: "error", error: retryErr.message });
+                notifyOverlay("show_approval", ap.id);
+                sendClientProgress(attempt, `等待用户在本机悬浮窗确认审批 #${ap.id} (${ap.toolName})`);
+                console.log(`[悬浮窗唤醒] 已在输入框上方弹出审批 #${ap.id}，正在等待用户点击...`);
+                const decision = await waitForApprovalDecision(ap.id, 55_000);
+                if (decision === "approved") {
+                  if (task) {
+                    updateActiveTask(task.id, { stage: "已获批，继续执行" });
+                  }
+                  sendClientProgress(attempt + 1, `已获得用户放行 #${ap.id}，正在继续执行 ${toolName}...`);
+                  continue;
+                }
+                if (decision === "denied") {
+                  if (task) endActiveTask(task.id, { status: "denied", error: "用户拒绝" });
                   return {
                     jsonrpc: "2.0",
                     id,
                     result: {
-                      content: [{ type: "text", text: `错误: ${retryErr.message}` }],
+                      content: [
+                        {
+                          type: "text",
+                          text: `操作已取消：用户在输入框上方的权限弹窗中点击了【拒绝】（目标路径：${ap.targetPath}）。`,
+                        },
+                      ],
                       isError: true,
                     },
                   };
                 }
+                if (task) endActiveTask(task.id, { status: "timeout", error: "审批等待超时" });
+              } else if (task) {
+                endActiveTask(task.id, { status: "approval_needed", error: "需要本机审批" });
               }
-              if (decision === "denied") {
-                if (task) endActiveTask(task.id, { status: "denied", error: "用户拒绝" });
-                return {
-                  jsonrpc: "2.0",
-                  id,
-                  result: {
-                    content: [
-                      {
-                        type: "text",
-                        text: `操作已取消：用户在输入框上方的权限弹窗中点击了【拒绝】（目标路径：${ap.targetPath}）。`,
-                      },
-                    ],
-                    isError: true,
-                  },
-                };
-              }
-              if (task) endActiveTask(task.id, { status: "timeout", error: "审批等待超时" });
-            } else if (task) {
-              endActiveTask(task.id, { status: "approval_needed", error: "需要本机审批" });
-            }
 
-            // 无悬浮窗在线或等待超时兜底
+              // 无悬浮窗在线或等待超时兜底
+              return {
+                jsonrpc: "2.0",
+                id,
+                result: {
+                  content: [
+                    {
+                      type: "text",
+                      text:
+                        `⏸️ [需要用户审批 #${ap.id}]\n` +
+                        `原因：${ap.reason}\n` +
+                        `请求操作：${ap.toolName} -> ${ap.targetPath}\n` +
+                        `审批弹窗已超时或未响应，请告知用户点击输入框上方弹窗（或访问 http://127.0.0.1:${CONFIG.adminPort}）放行后重试。`,
+                    },
+                  ],
+                  isError: true,
+                },
+              };
+            }
+            if (task) endActiveTask(task.id, { status: "error", error: toolErr.message });
             return {
               jsonrpc: "2.0",
               id,
               result: {
-                content: [
-                  {
-                    type: "text",
-                    text:
-                      `⏸️ [需要用户审批 #${ap.id}]\n` +
-                      `原因：${ap.reason}\n` +
-                      `请求操作：${ap.toolName} -> ${ap.targetPath}\n` +
-                      `审批弹窗已超时或未响应，请告知用户点击输入框上方弹窗（或访问 http://127.0.0.1:${CONFIG.adminPort}）放行后重试。`,
-                  },
-                ],
+                content: [{ type: "text", text: `错误: ${toolErr.message}` }],
                 isError: true,
               },
             };
           }
-          if (task) endActiveTask(task.id, { status: "error", error: toolErr.message });
-          return {
-            jsonrpc: "2.0",
-            id,
-            result: {
-              content: [{ type: "text", text: `错误: ${toolErr.message}` }],
-              isError: true,
-            },
-          };
         }
       }
 

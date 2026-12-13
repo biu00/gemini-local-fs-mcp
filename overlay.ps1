@@ -2092,7 +2092,8 @@ function Render-AdminConsoleData($snap) {
 
       $info = New-Object System.Windows.Controls.TextBlock
       $tagTxt = if ($s.reverted) { "[已撤销] " } else { "" }
-      $info.Text = "$tagTxt$($s.tool) · $($s.displayPath)"
+      $pathLabel = if ($s.sourceDisplayPath) { "$($s.sourceDisplayPath) -> $($s.displayPath)" } else { "$($s.displayPath)" }
+      $info.Text = "$tagTxt$($s.tool) · $pathLabel"
       $info.FontFamily = New-Object System.Windows.Media.FontFamily("Consolas, Cascadia Mono")
       $info.FontSize = 10.5
       $info.TextTrimming = [System.Windows.TextTrimming]::CharacterEllipsis
@@ -2155,10 +2156,11 @@ function Render-AdminConsoleData($snap) {
   } else {
     foreach ($lg in ($logs | Select-Object -First 12)) {
       $timeStr = ""
-      if ($lg.at) {
-        try { $timeStr = ([DateTime]::Parse([string]$lg.at)).ToLocalTime().ToString("HH:mm:ss") } catch { $timeStr = "" }
+      $rawTs = if ($lg.time) { [string]$lg.time } elseif ($lg.at) { [string]$lg.at } else { "" }
+      if ($rawTs) {
+        try { $timeStr = ([DateTime]::Parse($rawTs)).ToLocalTime().ToString("HH:mm:ss") } catch { $timeStr = "" }
       }
-      $detail = if ($lg.path) { [string]$lg.path } elseif ($lg.command) { [string]$lg.command } elseif ($lg.label) { [string]$lg.label } else { "" }
+      $detail = if ($lg.from -and $lg.to) { "$($lg.from) -> $($lg.to)" } elseif ($lg.path) { [string]$lg.path } elseif ($lg.command) { [string]$lg.command } elseif ($lg.label) { [string]$lg.label } else { "" }
       $tbL = New-Object System.Windows.Controls.TextBlock
       $tbL.Text = "[$timeStr] $($lg.type)  $detail"
       $tbL.FontFamily = New-Object System.Windows.Media.FontFamily("Consolas, Cascadia Mono")
