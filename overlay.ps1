@@ -936,12 +936,16 @@ function Update-ModeHighlight([string]$mode, [bool]$hasPending) {
   } elseif ($Script:ActiveTasks.Count -gt 0) {
     $borderHex = if ($isLight) { "#1A73E8" } else { "#4C8DF6" }
     $OuterCard.BorderBrush = BrushFromHex($borderHex)
-    $PillCard.BorderBrush = BrushFromHex($borderHex)
+    $PillCard.BorderBrush = if ($Script:PillHovered) { $PillAuroraBrush } else { BrushFromHex($borderHex) }
   } else {
     $borderHex = if ($isLight) { "#DDE3EA" } else { "#333537" }
     $OuterCard.BorderBrush = BrushFromHex($borderHex)
-    $pillBorder = if ($isLight) { "#D3DCE6" } else { "#3C4043" }
-    $PillCard.BorderBrush = BrushFromHex($pillBorder)
+    if ($Script:PillHovered) {
+      $PillCard.BorderBrush = $PillAuroraBrush
+    } else {
+      $pillBorder = if ($isLight) { "#D3DCE6" } else { "#3C4043" }
+      $PillCard.BorderBrush = BrushFromHex($pillBorder)
+    }
   }
 }
 
@@ -1536,19 +1540,17 @@ $PillCard.Add_MouseLeftButtonDown({
 $PillCard.Add_MouseEnter({
   $Script:PillHovered = $true
   $PillCard.BorderBrush = $PillAuroraBrush
+  $PillCard.BorderThickness = New-Object System.Windows.Thickness(1.5)
   if ($PillShadow) {
-    $PillShadow.BlurRadius = 20
-    $PillShadow.Opacity = if ($Script:IsLightTheme) { 0.22 } else { 0.58 }
+    $PillShadow.BlurRadius = 22
+    $PillShadow.Opacity = if ($Script:IsLightTheme) { 0.24 } else { 0.60 }
   }
 })
 
 $PillCard.Add_MouseLeave({
   $Script:PillHovered = $false
-  if ($Script:HasPending) {
-    $PillCard.BorderBrush = BrushFromHex($(if ($Script:IsLightTheme) { "#F9AB00" } else { "#F59E0B" }))
-  } else {
-    $PillCard.BorderBrush = BrushFromHex($(if ($Script:IsLightTheme) { "#D3DCE6" } else { "#3C4043" }))
-  }
+  $PillCard.BorderThickness = New-Object System.Windows.Thickness(1)
+  Update-ModeHighlight $Script:LastMode $Script:HasPending
   if ($PillShadow) {
     $PillShadow.BlurRadius = if ($Script:IsLightTheme) { 14 } else { 16 }
     $PillShadow.Opacity = if ($Script:IsLightTheme) { 0.14 } else { 0.42 }
