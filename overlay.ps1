@@ -242,10 +242,10 @@ public class GeminiWindowLocator {
     <!-- 态 1：常驻 Gemini 迷你药丸按钮 (NS2 风格常驻流光边框，轻点展开，按住拖动，右键复位) -->
     <Border Name="PillCard"
             Margin="10"
-            CornerRadius="19"
+            CornerRadius="18"
             Background="#F21E1F20"
             BorderBrush="#3C4043"
-            BorderThickness="2"
+            BorderThickness="1.15"
             Padding="11,5.5"
             Cursor="Hand"
             Visibility="Visible"
@@ -281,7 +281,7 @@ public class GeminiWindowLocator {
             CornerRadius="20"
             Background="#F71E1F20"
             BorderBrush="#333537"
-            BorderThickness="1.8"
+            BorderThickness="1"
             Padding="14,9,14,11"
             Visibility="Collapsed">
       <Border.Effect>
@@ -577,10 +577,10 @@ function New-Ns2FlowBrush([string[]]$hexStops) {
   return @{ Brush = $brush; Transform = $xform }
 }
 
-# 深色主题：晶莹霓虹虹彩；浅色主题：NS2 实机白底高明度珍珠虹彩；干活态：极速冷青电光紫
-$Script:FlowDark = New-Ns2FlowBrush @("#38D6FF", "#4DF2B8", "#FFE066", "#FF7EB6", "#A57BFF", "#4FA8FF", "#38D6FF")
-$Script:FlowLight = New-Ns2FlowBrush @("#00B4FF", "#00D68F", "#FFB800", "#FF549A", "#8B5CF6", "#1A73E8", "#00B4FF")
-$Script:FlowBusy = New-Ns2FlowBrush @("#00E5FF", "#4285F4", "#9B72CB", "#00E5FF", "#4285F4", "#9B72CB", "#00E5FF")
+# 淡雅珍珠极光细线调色盘（克制半透明流光，不刺眼不厚重）
+$Script:FlowDark = New-Ns2FlowBrush @("#B05CC8FF", "#A86EE2C2", "#A8F0D68A", "#B0E68BBF", "#B0A98CF5", "#B06EA4FF", "#B05CC8FF")
+$Script:FlowLight = New-Ns2FlowBrush @("#9E3CA6F0", "#9636C29B", "#9EE0B452", "#9EE072AA", "#9E9478EB", "#9E4C8BF5", "#9E3CA6F0")
+$Script:FlowBusy = New-Ns2FlowBrush @("#C84CD8FF", "#C85B9BFF", "#C8A67FE8", "#C84CD8FF", "#C85B9BFF", "#C8A67FE8", "#C84CD8FF")
 
 $Script:FlowRunning = $false
 $Script:FlowSpeedMode = ""
@@ -600,7 +600,7 @@ function Sync-FlowAnimation([bool]$shouldRun, [bool]$isBusy = $false) {
 
   if ($Script:FlowRunning -and $Script:FlowSpeedMode -eq $targetSpeed) { return }
 
-  $sec = if ($isBusy) { 1.45 } else { 3.4 }
+  $sec = if ($isBusy) { 1.8 } else { 4.6 }
   $anim = New-Object System.Windows.Media.Animation.DoubleAnimation
   # 数学精确无缝周期：EndPoint=(1,0.4) -> 1^2 + 0.4^2 = 1.16，X 走完 1.16 恰好等于 1.0000 个 Repeat 周期，零跳变接缝
   $anim.From = 0.0
@@ -1593,16 +1593,16 @@ $PillCard.Add_MouseLeftButtonDown({
 
 $PillCard.Add_MouseEnter({
   $Script:PillHovered = $true
-  $PillCard.BorderThickness = New-Object System.Windows.Thickness(2.4)
+  $PillCard.BorderThickness = New-Object System.Windows.Thickness(1.45)
   if ($PillShadow) {
-    $PillShadow.BlurRadius = 24
-    $PillShadow.Opacity = if ($Script:IsLightTheme) { 0.25 } else { 0.62 }
+    $PillShadow.BlurRadius = 20
+    $PillShadow.Opacity = if ($Script:IsLightTheme) { 0.20 } else { 0.52 }
   }
 })
 
 $PillCard.Add_MouseLeave({
   $Script:PillHovered = $false
-  $PillCard.BorderThickness = New-Object System.Windows.Thickness(2)
+  $PillCard.BorderThickness = New-Object System.Windows.Thickness(1.15)
   Update-ModeHighlight $Script:LastMode $Script:HasPending
   if ($PillShadow) {
     $PillShadow.BlurRadius = if ($Script:IsLightTheme) { 15 } else { 18 }
